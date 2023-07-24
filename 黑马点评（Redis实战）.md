@@ -1,0 +1,698 @@
+# 黑马点评（Redis实战）
+
+### 项目快速启动
+
+配置数据库，导入文件 [hmdp.sql](..\..\BaiduNetdiskDownload\7、Redis入门到实战教程\Redis-笔记资料\02-实战篇\资料\hmdp.sql) 
+
+
+
+配置Redis，修改密码
+
+
+
+后端项目
+
+> 修改application_original.yaml  为  application.yaml 并且修改文件中关于数据库和Redis的配置
+
+![image-20230721114107678](./assets/image-20230721114107678.png)
+
+
+
+前端项目
+
+> 进入nginx文件夹，打开命令行输入 start nginx.exe
+>
+> 访问地址     http://localhost:8080/
+
+
+
+
+
+## 短信登录
+
+### 基于session实现
+
+登录流程图
+
+![image-20230720145011054](./assets/image-20230720145011054.png)
+
+发送短信验证码（这里是没有真实实现短信验证码，后续考虑加上）
+
+```java
+@Override
+public Result sentCode(String phone, HttpSession session) {
+    if( !RegexUtils.isCodeInvalid(phone))  return Result.fail("手机号格式错误!");
+
+    String code = RandomUtil.randomNumbers(6);
+
+    session.setAttribute("code",code);
+
+    log.debug("发送短信验证码成功，验证码：{}", code);
+
+    return Result.ok();
+}
+```
+
+登录逻辑
+
+```java
+@Override
+public Result login(LoginFormDTO loginForm, HttpSession session) {
+    // 1.校验手机号
+    String phone = loginForm.getPhone();
+    if (RegexUtils.isPhoneInvalid(phone)) {
+        // 2.如果不符合，返回错误信息
+        return Result.fail("手机号格式错误！");
+    }
+    // 3.校验验证码
+    Object cacheCode = session.getAttribute("code");
+    String code = loginForm.getCode();
+    if(cacheCode == null || !cacheCode.toString().equals(code)){
+        //3.不一致，报错
+        return Result.fail("验证码错误");
+    }
+    //一致，根据手机号查询用户
+    User user = query().eq("phone", phone).one();
+
+    //5.判断用户是否存在
+    if(user == null){
+        //不存在，则创建
+        user = new User();
+        user.setPhone(phone);
+        user.setNickName(USER_NICK_NAME_PREFIX+RandomUtil.randomString(10));
+        save(user);
+    }
+    //7.保存用户信息到session中
+    UserDTO userDTO = new UserDTO();
+    BeanUtils.copyProperties(user, userDTO);
+    session.setAttribute("user", userDTO);
+    return Result.ok();
+}
+```
+
+拦截器
+
+![image-20230720145313615](./assets/image-20230720145313615.png)
+
+ThreadLocal
+
+`ThreadLocal` 叫做本地线程变量，意思是说，`ThreadLocal` 中填充的的是当前线程的变量，该变量对其他线程而言是封闭且隔离的，`ThreadLocal` 为变量在每个线程中创建了一个副本，这样每个线程都可以访问自己内部的副本变量。
+
+从字面意思很容易理解，但是实际角度就没那么容易了，作为一个面试常问的点，使用场景也是很丰富。
+
+- 1、在进行对象跨层传递的时候，使用ThreadLocal可以避免多次传递，打破层次间的约束。
+- 2、线程间数据隔离
+- 3、进行事务操作，用于存储线程事务信息。
+- 4、数据库连接，`Session`会话管理。
+
+```java
+public class UserHolder {
+    private static final ThreadLocal<UserDTO> tl = new ThreadLocal<>();
+
+    public static void saveUser(UserDTO user){
+        tl.set(user);
+    }
+
+    public static UserDTO getUser(){
+        return tl.get();
+    }
+
+    public static void removeUser(){
+        tl.remove();
+    }
+}
+```
+
+拦截器
+
+```java
+public class LoginInterceptor implements HandlerInterceptor {
+    // 在进入controller之前之星
+    @Override
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
+        //1.获取session
+        HttpSession session = request.getSession();
+        //2.获取session中的用户
+        Object user = session.getAttribute("user");
+        //3.判断用户是否存在
+        if(user == null){
+            //4.不存在，拦截，返回401状态码
+            response.setStatus(401);
+            return false;
+        }
+        //5.存在，保存用户信息到Threadlocal
+        UserHolder.saveUser((UserDTO) user);
+        return true;
+    }
+}
+```
+
+加入拦截器
+
+```java
+@Configuration
+public class MvcConfig implements WebMvcConfigurer {
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        // 登录拦截器
+        registry.addInterceptor(new LoginInterceptor())
+            // 哪些路径不拦截
+                .excludePathPatterns(
+                        "/shop/**",
+                        "/voucher/**",
+                        "/shop-type/**",
+                        "/upload/**",
+                        "/blog/hot",
+                        "/user/code",
+                        "/user/login"
+                );
+    }
+}
+```
+
+获取当前登录的用户
+
+```java
+@GetMapping("/me")
+public Result me(){
+    return Result.ok(UserHolder.getUser());
+}
+```
+
+### session存在的共享问题
+
+每个tomcat中都有一份属于自己的session,假设用户第一次访问第一台tomcat，并且把自己的信息存放到第一台服务器的session中，但是第二次这个用户访问到了第二台tomcat，那么在第二台服务器上，肯定没有第一台服务器存放的session，所以此时整个登录拦截功能就会出现问题，我们能如何解决这个问题呢？早期的方案是session拷贝，就是说虽然每个tomcat上都有不同的session，但是每当任意一台服务器的session修改时，都会同步给其他的Tomcat服务器的session，这样的话，就可以实现session的共享了
+
+但是这种方案具有两个大问题
+
+1、每台服务器中都有完整的一份session数据，服务器压力过大。
+
+2、session拷贝数据时，可能会出现延迟
+
+所以咱们后来采用的方案都是基于redis来完成，我们把session换成redis，redis数据本身就是共享的，就可以避免session共享的问题了。
+
+![image-20230720150449339](./assets/image-20230720150449339.png)
+
+
+
+### 基于Redis的实现
+
+流程图
+
+![image-20230721112018131](./assets/image-20230721112018131.png)
+
+登录
+
+```java
+@Override
+public Result login(LoginFormDTO loginForm, HttpSession session) {
+    // 1.校验手机号
+    String phone = loginForm.getPhone();
+    if (RegexUtils.isPhoneInvalid(phone)) {
+        // 2.如果不符合，返回错误信息
+        return Result.fail("手机号格式错误！");
+    }
+    // 3.校验验证码
+    Object cacheCode = stringRedisTemplate.opsForValue().get(LOGIN_CODE_KEY + phone);
+    String code = loginForm.getCode();
+    if(cacheCode == null || !cacheCode.toString().equals(code)){
+        //3.不一致，报错
+        return Result.fail("验证码错误");
+    }
+    //一致，根据手机号查询用户
+    User user = query().eq("phone", phone).one();
+
+    //5.判断用户是否存在
+    if(user == null){
+        //不存在，则创建
+        user = new User();
+        user.setPhone(phone);
+        user.setNickName(USER_NICK_NAME_PREFIX+RandomUtil.randomString(10));
+        save(user);
+    }
+    //7.保存用户信息到Redis中,生成token，返回给前端
+    UserDTO userDTO = new UserDTO();
+    BeanUtil.copyProperties(user, userDTO);
+    Map<String, Object> userMap = BeanUtil.beanToMap(userDTO, new HashMap<>(),
+            CopyOptions.create()
+                    .setIgnoreNullValue(true)
+                    .setFieldValueEditor((fieldName, fieldValue) -> fieldValue.toString()));
+    String token = UUID.randomUUID().toString(true);
+    String tokenKey = LOGIN_USER_KEY + token;
+    stringRedisTemplate.opsForHash().putAll(tokenKey,userMap);
+    stringRedisTemplate.expire(tokenKey, LOGIN_USER_TTL, TimeUnit.MINUTES);
+    return Result.ok(token);
+}
+```
+
+发送短信
+
+```java
+@Override
+public Result sentCode(String phone, HttpSession session) {
+    if( !RegexUtils.isCodeInvalid(phone))  return Result.fail("手机号格式错误!");
+
+    String code = RandomUtil.randomNumbers(6);
+
+    // 验证码存储在redis
+    stringRedisTemplate.opsForValue().set( LOGIN_CODE_KEY + phone, code, 2, TimeUnit.MINUTES);
+
+    log.debug("发送短信验证码成功，验证码：{}", code);
+
+    return Result.ok();
+}
+```
+
+刷新redis中用户信息过滤器（使得redis中的用户信息在用户最后一次访问之后的30分钟失效）
+
+```java
+public class RefreshTokenInterceptor implements HandlerInterceptor {
+
+    private StringRedisTemplate stringRedisTemplate;
+
+    public RefreshTokenInterceptor(StringRedisTemplate stringRedisTemplate) {
+        this.stringRedisTemplate = stringRedisTemplate;
+    }
+    @Override
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
+        // 1.获取请求头中的token
+        String token = request.getHeader("authorization");
+        if (StrUtil.isBlank(token)) {
+            return true;
+        }
+
+        // 2.基于TOKEN获取redis中的用户
+        String key  = LOGIN_USER_KEY + token;
+        Map<Object, Object> userMap = stringRedisTemplate.opsForHash().entries(key);
+        // 3.判断用户是否存在
+        if (userMap.isEmpty()) {
+            return true;
+        }
+
+        // 用户存在，刷新时间，存入UserHolder
+        UserDTO userDTO = BeanUtil.fillBeanWithMap(userMap, new UserDTO(), false);
+        UserHolder.saveUser(userDTO);
+        stringRedisTemplate.expire(key,LOGIN_USER_TTL, TimeUnit.MINUTES);
+        return  true;
+    }
+
+    @Override
+    public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) throws Exception {
+        // 移除用户
+        UserHolder.removeUser();
+    }
+}
+```
+
+登录拦截器
+
+```java
+public class LoginInterceptor implements HandlerInterceptor {
+    // 在进入controller之前执行
+    @Override
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
+        // 1.判断是否需要拦截（ThreadLocal中是否有用户）
+        if (UserHolder.getUser() == null) {
+            // 没有，需要拦截，设置状态码
+            response.setStatus(401);
+            // 拦截
+            return false;
+        }
+        // 有用户，则放行
+        return true;
+    }
+
+}
+```
+
+注册拦截器
+
+```java
+@Configuration
+public class MvcConfig implements WebMvcConfigurer {
+    @Resource
+    StringRedisTemplate stringRedisTemplate;
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        // 登录拦截器
+        registry.addInterceptor(new LoginInterceptor())
+                .excludePathPatterns(
+                        "/shop/**",
+                        "/voucher/**",
+                        "/shop-type/**",
+                        "/upload/**",
+                        "/blog/hot",
+                        "/user/code",
+                        "/user/login"
+                ).order(1);
+        // Redis刷新，order越小越先执行
+        registry.addInterceptor(new RefreshTokenInterceptor(stringRedisTemplate)).order(0);
+    }
+}
+```
+
+
+
+## 商户查询缓存
+
+​		缓存数据存储于代码中,而代码运行在内存中,内存的读写性能远高于磁盘,缓存可以大大降低**用户访问并发量带来的**服务器读写压力。缓存的信息主要是对于一致性要求不太高的数据，例如商铺类别，商铺的主要信息等。还比如浏览量等，注意如果是浏览量这种会频繁更新的数据，在更新缓存的策略是不用每次都去更新缓存，可以采用定时更新缓存的策略。
+
+### 添加和更新缓存
+
+**添加缓存**
+
+![image-20230721151953565](./assets/image-20230721151953565.png)
+
+**更新缓存**
+
+![image-20230721152043380](./assets/image-20230721152043380.png)
+
+**更新缓存时解决数据不一致**
+
+![image-20230721152136958](./assets/image-20230721152136958.png)
+
+在以上三种方案中，我们选择第一种方案。
+
+* 删除缓存还是更新缓存？
+  * 更新缓存：每次更新数据库都更新缓存，无效写操作较多
+  * 删除缓存：更新数据库时让缓存失效，查询时再更新缓存（√）
+
+* 如何保证缓存与数据库的操作的同时成功或失败？
+  * 单体系统，将缓存与数据库操作放在一个事务（√）
+  * 分布式系统，利用TCC等分布式事务方案
+
+* 先操作缓存还是先操作数据库？
+  * 先删除缓存，再操作数据库
+  * 先操作数据库，再删除缓存（√）
+
+**代码实现**
+
+查询商铺
+
+```java
+@Override
+public Result queryShopById(Long id) {
+
+    String cacheShop = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
+
+    // redis中查到了 就直接返回
+    if(!StrUtil.isBlank(cacheShop)){
+        Shop shop = JSONUtil.toBean(cacheShop, Shop.class);
+        return  Result.ok(shop);
+    }
+
+    // 查询数据库
+    Shop shop = getById(id);
+    if( shop == null){
+        return  Result.fail("该店铺不存在。");
+    }
+
+    // 查到了，写入redis并设置过期时间
+    stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, JSONUtil.toJsonStr(shop), CACHE_SHOP_TTL, TimeUnit.MINUTES);
+    return Result.ok(shop);
+}
+```
+
+更新商铺信息（注意**@Transactional注解**）
+
+```java
+@Override
+@Transactional
+public Result updateShop(Shop shop) {
+    // 先更新数据库，在删除缓存，并且加上事务注解，保证函数的操作全部成功或者全部失败
+
+    Long id = shop.getId();
+    if(id == null){
+        return  Result.fail("店铺id不能为空");
+    }
+
+    updateById(shop);
+
+    stringRedisTemplate.delete(CACHE_SHOP_KEY + id);
+
+    return Result.ok();
+}
+```
+
+### 缓存穿透
+
+缓存穿透 ：缓存穿透是指客户端请求的数据在缓存中和数据库中都不存在，这样缓存永远不会生效，这些请求都会打到数据库。
+
+常见的解决方案有两种：
+
+* 缓存空对象
+  * 优点：实现简单，维护方便
+  * 缺点：
+    * 额外的内存消耗
+    * 可能造成短期的不一致
+* 布隆过滤
+  * 优点：内存占用较少，没有多余key
+  * 缺点：
+    * 实现复杂
+    * 存在误判可能
+
+
+
+**缓存空对象：**当我们客户端访问不存在的数据时，先请求redis，但是此时redis中没有数据，此时会访问到数据库，但是数据库中也没有数据，这个数据穿透了缓存，直击数据库，我们都知道数据库能够承载的并发不如redis这么高，如果大量的请求同时过来访问这种不存在的数据，这些请求就都会访问到数据库，简单的解决方案就是哪怕这个数据在数据库中也不存在，我们也把这个数据存入到redis中去，这样，下次用户过来访问这个不存在的数据，那么在redis中也能找到这个数据就不会进入到缓存了
+
+
+
+**布隆过滤：**布隆过滤器其实采用的是哈希思想来解决这个问题，通过一个庞大的二进制数组，走哈希思想去判断当前这个要查询的这个数据是否存在，如果布隆过滤器判断存在，则放行，这个请求会去访问redis，哪怕此时redis中的数据过期了，但是数据库中一定存在这个数据，在数据库中查询出来这个数据后，再将其放入到redis中，
+
+假设布隆过滤器判断这个数据不存在，则直接返回
+
+这种方式优点在于节约内存空间，存在误判，误判原因在于：布隆过滤器走的是哈希思想，只要哈希思想，就可能存在哈希冲突
+
+![image-20230724143209002](./assets/image-20230724143209002.png)
+
+**使用缓存空对象解决缓存穿透**
+
+![image-20230724143416245](./assets/image-20230724143416245.png)
+
+查询商铺使用缓存空字符串来解决缓存穿透
+
+```java
+private Shop queryShopWithCacheNull(Long id){
+    String cacheShop = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
+
+    // redis中查到了 就直接返回
+    if(!StrUtil.isBlank(cacheShop)){
+        Shop shop = JSONUtil.toBean(cacheShop, Shop.class);
+        return  shop;
+    }
+
+
+    // 说明cache中有这个key，但value是空字符串，说明是数据库不存在的，直接返回空，避免缓存穿透
+    if(cacheShop != null){
+        return  null;
+    }
+
+    // 查询数据库
+    Shop shop = getById(id);
+    if( shop == null){
+        // 未查到，缓存空字符串，避免缓存穿透
+        stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, "", CACHE_SHOP_TTL, TimeUnit.MINUTES);
+        return  null;
+    }
+
+    // 查到了，写入redis并设置过期时间
+    stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, JSONUtil.toJsonStr(shop), CACHE_SHOP_TTL, TimeUnit.MINUTES);
+    return shop;
+
+}
+```
+
+缓存穿透的解决方案有哪些？
+
+* 缓存null值
+* 布隆过滤
+* 增强id的复杂度，避免被猜测id规律
+* 做好数据的基础格式校验
+* 加强用户权限校验
+* 做好热点参数的限流
+
+
+
+### 缓存雪崩
+
+缓存雪崩是指在同一时段**大量的缓存key同时失效**或者**Redis服务宕机**，导致大量请求到达数据库，带来巨大压力。
+
+解决方案：
+
+* 给不同的Key的TTL添加随机值
+* 利用Redis集群提高服务的可用性
+* 给缓存业务添加降级限流策略
+* 给业务添加多级缓存
+
+![image-20230724145903799](./assets/image-20230724145903799.png)
+
+### 缓存击穿
+
+缓存击穿问题也叫**热点Key**问题，就是一个被**高并发访问并且缓存重建业务较复杂的key突然失效**了，无数的请求访问会在瞬间给数据库带来巨大的冲击。
+
+![image-20230724150012654](./assets/image-20230724150012654.png)
+
+常见的解决方案有两种：
+
+* 互斥锁
+* 逻辑过期
+
+#### **互斥锁**
+
+因为锁能实现互斥性。假设线程过来，只能一个人一个人的来访问数据库，从而避免对于数据库访问压力过大，但这也会影响查询的性能，因为此时会让查询的性能从并行变成了串行，我们可以采用tryLock方法 + double check来解决这样的问题。
+
+假设现在线程1过来访问，他查询缓存没有命中，但是此时他获得到了锁的资源，那么线程1就会一个人去执行逻辑，假设现在线程2过来，线程2在执行过程中，并没有获得到锁，那么线程2就可以进行到休眠，直到线程1把锁释放后，线程2获得到锁，然后再来执行逻辑，此时就能够从缓存中拿到数据了。
+
+![image-20230724150118298](./assets/image-20230724150118298.png)
+
+业务流程
+
+![image-20230724150307685](./assets/image-20230724150307685.png)
+
+**这里使用了redis的setnx方法来表示获取锁，该方法含义是redis中如果没有这个key，则插入成功**
+
+```java
+private boolean tryGetLock(String key ){
+    Boolean flag = stringRedisTemplate.opsForValue().setIfAbsent(key, "1", 10, TimeUnit.SECONDS);
+    return BooleanUtil.isTrue(flag);
+}
+
+private void unlock(String key) {
+    stringRedisTemplate.delete(key);
+}
+```
+
+```java
+private Shop queryWithMutex(Long id){
+    String cacheShop = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
+
+    // redis中查到了 就直接返回
+    if(!StrUtil.isBlank(cacheShop)){
+        Shop shop = JSONUtil.toBean(cacheShop, Shop.class);
+        return  shop;
+    }
+
+
+    // 说明cache中有这个key，但value是空字符串，说明是数据库不存在的，直接返回空，避免缓存穿透
+    if(cacheShop != null){
+        return  null;
+    }
+
+
+    //  cacheShop == null , 没有从redis中查到， 尝试获得互斥锁，
+    Shop shop = null;
+    try {
+        boolean isLock = tryGetLock(LOCK_SHOP_KEY + id);
+        if(!isLock){
+            Thread.sleep(50);
+            return queryWithMutex(id);
+        }
+
+
+        // 查询数据库
+        shop = getById(id);
+        if( shop == null){
+            // 未查到，缓存空字符串，避免缓存穿透
+            stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, "", CACHE_SHOP_TTL, TimeUnit.MINUTES);
+            return  null;
+        }
+
+        // 查到了，写入redis并设置过期时间
+        stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, JSONUtil.toJsonStr(shop), CACHE_SHOP_TTL, TimeUnit.MINUTES);
+    }catch (Exception e){
+        throw new RuntimeException(e);
+    }
+    finally {
+        //7.释放互斥锁
+        unlock(LOCK_SHOP_KEY + id);
+    }
+    return shop;
+
+}
+```
+
+
+
+#### **逻辑过期**
+
+我们把过期时间设置在 redis的value中，注意：这个过期时间并不会直接作用于redis，而是我们后续通过逻辑去处理。假设线程1去查询缓存，然后从value中判断出来当前的数据已经过期了，此时线程1去获得互斥锁，那么其他线程会进行阻塞，获得了锁的线程他会开启一个 线程去进行 以前的重构数据的逻辑，直到新开的线程完成这个逻辑后，才释放锁， 而线程1直接进行返回，假设现在线程3过来访问，由于线程线程2持有着锁，所以线程3无法获得锁，线程3也直接返回数据，只有等到新开的线程2把重建数据构建完后，其他线程才能走返回正确的数据。
+
+这种方案巧妙在于，异步的构建缓存，缺点在于在构建完缓存之前，返回的都是脏数据。
+
+![image-20230724150218092](./assets/image-20230724150218092.png)
+
+流程图
+
+![image-20230724160309351](./assets/image-20230724160309351.png)
+
+
+
+代码实现
+
+```java
+// 使用了线程池
+private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
+```
+
+```java
+private Shop queryWithLogicalExpire(Long id){
+    String cacheShop = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
+
+    // 判断是否存在
+    if (StrUtil.isBlank(cacheShop)) {
+        // 不存在，直接返回
+        return null;
+    }
+
+    // 如果存在,且是空字符串，那么这是缓存空字符串在解决  缓存击穿
+    if(cacheShop.equals("")){
+        return  null;
+    }
+
+    RedisData shopDate = JSONUtil.toBean(cacheShop, RedisData.class);
+    LocalDateTime expireTime = shopDate.getExpireTime();
+    Shop shop = JSONUtil.toBean((JSONObject) shopDate.getData(), Shop.class);
+
+    // 没有过期
+    if (expireTime.isAfter(LocalDateTime.now())) {
+        return  shop;
+    }
+
+    // 过期了
+
+    boolean isLock = tryGetLock(LOCK_SHOP_KEY + id);
+    if(!isLock){
+        return  shop;
+    }
+    CACHE_REBUILD_EXECUTOR.submit( ()->{
+        try{
+            //重建缓存
+            // 查询数据库
+            Shop newShop = getById(id);
+            if( newShop == null){
+                // 未查到，缓存空字符串，避免缓存穿透
+                stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, "", CACHE_SHOP_TTL, TimeUnit.MINUTES);
+            }
+
+            RedisData redisData = new RedisData();
+            redisData.setData(newShop);
+            redisData.setExpireTime(LocalDateTime.now().plusSeconds(20L));
+            // 查到了，写入redis并设置过期时间
+            stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, JSONUtil.toJsonStr(redisData), CACHE_SHOP_TTL, TimeUnit.MINUTES);
+        }catch (Exception e){
+            throw new RuntimeException(e);
+        }finally {
+            unlock(LOCK_SHOP_KEY + id);
+        }
+    });
+    return shop;
+}
+```
+
+#### 两者方案比较
+
+**互斥锁方案：**由于保证了互斥性，所以数据一致，且实现简单，因为仅仅只需要加一把锁而已，也没其他的事情需要操心，所以没有额外的内存消耗，缺点在于有锁就有死锁问题的发生，且只能串行执行性能肯定受到影响
+
+**逻辑过期方案：** 线程读取过程中不需要等待，性能好，有一个额外的线程持有锁去进行重构数据，但是在重构数据完成前，其他的线程只能返回之前的数据，且实现起来麻烦
+
+![image-20230724150239992](./assets/image-20230724150239992.png)
