@@ -9,6 +9,7 @@ import com.hmdp.entity.Shop;
 import com.hmdp.mapper.ShopMapper;
 import com.hmdp.service.IShopService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.utils.CacheClient;
 import com.hmdp.utils.RedisData;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -37,166 +38,33 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
-    private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
+    @Resource
+    private CacheClient cacheClient;
 
     @Override
     public Result queryShopById(Long id) {
 
         // 利用缓存空对象解决缓存穿透问题
-        Shop shop = queryShopWithCacheNull(id);
+        Shop shop = cacheClient
+                .queryWithPassThrough(CACHE_SHOP_KEY, id, Shop.class, this::getById, CACHE_SHOP_TTL, TimeUnit.MINUTES);
 
 
         // 利用互斥锁解决缓存击穿问题
-//        Shop shop = queryWithMutex(id);
+        // Shop shop = cacheClient
+        //         .queryWithMutex(CACHE_SHOP_KEY, id, Shop.class, this::getById, CACHE_SHOP_TTL, TimeUnit.MINUTES);
 
 
         // 利用逻辑过期解决缓存击穿问题
-//        Shop shop = queryWithLogicalExpire(id);
+        // Shop shop = cacheClient
+        //         .queryWithLogicalExpire(CACHE_SHOP_KEY, id, Shop.class, this::getById, 20L, TimeUnit.SECONDS);
+
+        if (shop == null) {
+            return Result.fail("店铺不存在！");
+        }
 
         return Result.ok(shop);
     }
 
-
-    private Shop queryShopWithCacheNull(Long id){
-        String cacheShop = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
-
-        // redis中查到了 就直接返回
-        if(!StrUtil.isBlank(cacheShop)){
-            Shop shop = JSONUtil.toBean(cacheShop, Shop.class);
-            return  shop;
-        }
-
-
-        // 说明cache中有这个key，但value是空字符串，说明是数据库不存在的，直接返回空，避免缓存穿透
-        if(cacheShop != null){
-            return  null;
-        }
-
-        // 查询数据库
-        Shop shop = getById(id);
-        if( shop == null){
-            // 未查到，缓存空字符串，避免缓存穿透
-            stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, "", CACHE_SHOP_TTL, TimeUnit.MINUTES);
-            return  null;
-        }
-
-        // 查到了，写入redis并设置过期时间
-        stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, JSONUtil.toJsonStr(shop), CACHE_SHOP_TTL, TimeUnit.MINUTES);
-        return shop;
-
-    }
-
-
-    private Shop queryWithMutex(Long id){
-        String cacheShop = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
-
-        // redis中查到了 就直接返回
-        if(!StrUtil.isBlank(cacheShop)){
-            Shop shop = JSONUtil.toBean(cacheShop, Shop.class);
-            return  shop;
-        }
-
-
-        // 说明cache中有这个key，但value是空字符串，说明是数据库不存在的，直接返回空，避免缓存穿透
-        if(cacheShop != null){
-            return  null;
-        }
-
-
-        //  cacheShop == null , 没有从redis中查到， 尝试获得互斥锁，
-        Shop shop = null;
-        try {
-            boolean isLock = tryGetLock(LOCK_SHOP_KEY + id);
-            if(!isLock){
-                Thread.sleep(50);
-                return queryWithMutex(id);
-            }
-
-
-            // 查询数据库
-            shop = getById(id);
-            if( shop == null){
-                // 未查到，缓存空字符串，避免缓存穿透
-                stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, "", CACHE_SHOP_TTL, TimeUnit.MINUTES);
-                return  null;
-            }
-
-            // 查到了，写入redis并设置过期时间
-            stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, JSONUtil.toJsonStr(shop), CACHE_SHOP_TTL, TimeUnit.MINUTES);
-        }catch (Exception e){
-            throw new RuntimeException(e);
-        }
-        finally {
-            //7.释放互斥锁
-            unlock(LOCK_SHOP_KEY + id);
-        }
-        return shop;
-
-    }
-
-
-    private Shop queryWithLogicalExpire(Long id){
-        String cacheShop = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
-
-        // 判断是否存在
-        if (StrUtil.isBlank(cacheShop)) {
-            // 不存在，直接返回
-            return null;
-        }
-
-        // 如果存在,且是空字符串，那么这是缓存空字符串在解决  缓存击穿
-        if(cacheShop.equals("")){
-            return  null;
-        }
-
-        RedisData shopDate = JSONUtil.toBean(cacheShop, RedisData.class);
-        LocalDateTime expireTime = shopDate.getExpireTime();
-        Shop shop = JSONUtil.toBean((JSONObject) shopDate.getData(), Shop.class);
-
-        // 没有过期
-        if (expireTime.isAfter(LocalDateTime.now())) {
-            return  shop;
-        }
-
-        // 过期了
-
-        boolean isLock = tryGetLock(LOCK_SHOP_KEY + id);
-        if(!isLock){
-            return  shop;
-        }
-        CACHE_REBUILD_EXECUTOR.submit( ()->{
-            try{
-                //重建缓存
-                // 查询数据库
-                Shop newShop = getById(id);
-                if( newShop == null){
-                    // 未查到，缓存空字符串，避免缓存穿透
-                    stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, "", CACHE_SHOP_TTL, TimeUnit.MINUTES);
-                }
-
-                RedisData redisData = new RedisData();
-                redisData.setData(newShop);
-                redisData.setExpireTime(LocalDateTime.now().plusSeconds(20L));
-                // 查到了，写入redis并设置过期时间
-                stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, JSONUtil.toJsonStr(redisData), CACHE_SHOP_TTL, TimeUnit.MINUTES);
-            }catch (Exception e){
-                throw new RuntimeException(e);
-            }finally {
-                unlock(LOCK_SHOP_KEY + id);
-            }
-        });
-
-        return shop;
-
-    }
-    private boolean tryGetLock(String key ){
-        Boolean flag = stringRedisTemplate.opsForValue().setIfAbsent(key, "1", 10, TimeUnit.SECONDS);
-        return BooleanUtil.isTrue(flag);
-    }
-
-    private void unlock(String key) {
-        stringRedisTemplate.delete(key);
-    }
     @Override
     @Transactional
     public Result updateShop(Shop shop) {
