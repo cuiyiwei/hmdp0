@@ -71,7 +71,7 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
         if (voucher.getEndTime().isBefore(LocalDateTime.now())) {
             return Result.fail("抢购已结束。");
         }
-
+        
         boolean success = seckillVoucherService.update()
                 .setSql("stock= stock -1")
                 .eq("voucher_id", voucherId).gt("stock",0).update(); //where id = ? and stock > 0
