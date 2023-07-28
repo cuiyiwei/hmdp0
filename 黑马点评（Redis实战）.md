@@ -697,9 +697,7 @@ private Shop queryWithLogicalExpire(Long id){
 
 ![image-20230724150239992](./assets/image-20230724150239992.png)
 
-
-
-## 封装工具类
+### 封装工具类
 
 **（泛型的使用，函数式编程，函数作为参数的传递，封装造轮子的思想）**
 
@@ -911,5 +909,128 @@ public Result queryShopById(Long id) {
     }
 
     return Result.ok(shop);
+}
+```
+
+
+
+## 优惠券秒杀
+
+### 全局唯一ID
+
+(使用数据库自带的自增id)场景分析：
+
+1. 如果我们的id具有太明显的规则，用户或者说商业对手很容易猜测出来我们的一些敏感信息，比如商城在一天时间内，卖出了多少单，这明显不合适。
+2. 我们商城规模越来越大，mysql的单表的容量不宜超过500W，数据量过大之后，我们要进行拆库拆表，但拆分表了之后，他们从逻辑上讲他们是同一张表，所以他们的id是不能一样的， 于是乎我们需要保证id的唯一性。
+
+**全局ID生成器**，是一种在分布式系统下用来生成全局唯一ID的工具，一般要满足下列特性：
+
+![image-20230727155925189](./assets/image-20230727155925189.png)
+
+为了增加ID的安全性，我们可以不直接使用Redis自增的数值，而是拼接一些其它信息：
+
+![image-20230727155940774](./assets/image-20230727155940774.png)
+
+ID的组成部分：符号位：1bit，永远为0
+
+时间戳：31bit，以秒为单位，可以使用69年
+
+序列号：32bit，秒内的计数器，支持每秒产生2^32个不同ID
+
+**ID生成器，运用了redis中的自增increment**
+
+```java
+@Component
+public class RedisIdWorker {
+    /**
+     * 开始时间戳 2000-1-1
+     */
+    private static final long BEGIN_TIMESTAMP = 1640995200L;
+    /**
+     * 序列号的位数
+     */
+    private static final int COUNT_BITS = 32;
+
+    @Resource
+    private StringRedisTemplate stringRedisTemplate;
+
+
+    public long nextId(String keyPrefix) {
+        // 1.生成时间戳
+        long newTime = LocalDateTime.now().toEpochSecond(ZoneOffset.UTC);
+        long timeStamp = newTime - BEGIN_TIMESTAMP;
+
+        // 2.生成序列号，使用redis的自增id
+        // 2.1.获取当前日期，精确到天，可以很方便的统计到每年每天每月的订单量
+        String date = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy:MM:dd"));
+        // 2.2.自增长
+        long count = stringRedisTemplate.opsForValue().increment("icr:" + keyPrefix + ":" + date);
+
+        // 3.拼接并返回
+        return timeStamp << 32 | count;
+
+    }
+}
+```
+
+### 优惠券秒杀
+
+![image-20230727160922714](./assets/image-20230727160922714.png)
+
+考虑出现  **超卖**  问题：
+
+​		假设线程1过来查询库存，判断出来库存大于1，正准备去扣减库存，但是还没有来得及去扣减，此时线程2过来，线程2也去查询库存，发现这个数量一定也大于1，那么这两个线程都会去扣减库存，最终多个线程相当于一起去扣减库存，此时就会出现库存的超卖问题。
+
+![image-20230727161027887](./assets/image-20230727161027887.png)
+
+**悲观锁：**
+
+ 悲观锁可以实现对于数据的串行化执行，比如syn，和lock都是悲观锁的代表，同时，悲观锁中又可以再细分为公平锁，非公平锁，可重入锁，等等
+
+**乐观锁：**
+
+  乐观锁：会有一个版本号，每次操作数据会对版本号+1，再提交回数据时，会去校验是否比之前的版本大1 ，如果大1 ，则进行操作成功，这套机制的核心逻辑在于，如果在操作过程中，版本号只比原来大1 ，那么就意味着操作过程中没有人对他进行过修改，他的操作就是安全的，如果不大1，则数据被修改过，当然乐观锁还有一些变种的处理方式比如cas
+
+  乐观锁的典型代表：就是cas，利用cas进行无锁化机制加锁，如果预估值 == 内存值，则代表中间没有被人修改过，此时就将新值去替换 内存值
+
+**利用乐观锁解决实际问题**
+
+这里的版本号可以用库存来代替，如果修改数据库时的库存和之前查询时一样，那么就可以修改，不一样就报错。
+
+​	存在问题：实际情况中，可能有需要进程因为库存被修改过而抢购失败，但是库存依然是充足的
+
+​	解决方案：1. 抢购失败重试，直到库存不够；2. 判断时直接判断是否库存充足，不用判断是够库存和之前一样
+
+使用解决方案二实现优惠券秒杀的超卖问题。
+
+**@Transactional** 操作两个表开启事务回滚
+
+```java
+@Override
+@Transactional
+public Result seckillVoucher(Long voucherId) {
+    SeckillVoucher voucher = seckillVoucherService.getById(voucherId);
+    if (voucher.getBeginTime().isAfter(LocalDateTime.now())) {
+        return Result.fail("抢购时间未到。");
+    }
+
+    if (voucher.getEndTime().isBefore(LocalDateTime.now())) {
+        return Result.fail("抢购已结束。");
+    }
+    
+    boolean success = seckillVoucherService.update()
+            .setSql("stock= stock -1")
+            .eq("voucher_id", voucherId).gt("stock",0).update(); //where id = ? and stock > 0
+    if(!success){
+        return  Result.fail("抢票失败。");
+    }
+    VoucherOrder voucherOrder = new VoucherOrder();
+    voucherOrder.setVoucherId(voucherId);
+    Long userId = UserHolder.getUser().getId();
+    voucherOrder.setUserId(userId);
+    long orderId = redisIdWorker.nextId("order");
+    voucherOrder.setId(orderId);
+    voucherOrderService.save(voucherOrder);
+    return Result.ok(orderId);
 }
 ```
