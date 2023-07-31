@@ -59,6 +59,12 @@
             <version>5.7.17</version>
         </dependency>
 
+        <!-- 事务失效解决 -->
+        <dependency>
+            <groupId>org.aspectj</groupId>
+            <artifactId>aspectjweaver</artifactId>
+        </dependency>
+
         <!-- 使用阿里云短信服务 -->
         <!-- https://mvnrepository.com/artifact/com.aliyun/aliyun-java-sdk-core -->
         <dependency>

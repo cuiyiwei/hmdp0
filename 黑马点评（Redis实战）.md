@@ -973,7 +973,7 @@ public class RedisIdWorker {
 }
 ```
 
-### 优惠券秒杀
+### 优惠券秒杀（乐观锁）
 
 ![image-20230727160922714](./assets/image-20230727160922714.png)
 
@@ -1034,3 +1034,178 @@ public Result seckillVoucher(Long voucherId) {
     return Result.ok(orderId);
 }
 ```
+
+### 一人一单（悲观锁）
+
+![image-20230731154038956](./assets/image-20230731154038956.png)
+
+**问题：**现在的问题还是和之前一样，并发过来，查询数据库，都不存在订单，所以我们还是需要加锁，但是乐观锁比较适合更新数据，而现在是插入数据，所以我们需要使用悲观锁操作。
+
+```java
+// 锁住方法，这样的话，不同的用户过来也需要进行等待。我们的目的是同一用户进来的时候需要锁住，该方案不行。
+
+@Transactional
+public synchronized Result createVoucherOrder(Long voucherId) {
+    // 创建订单
+}
+```
+
+
+```java
+// 在创建订单的方法锁住用户id，存在问题。所释放之后，创建订单的方法还没有完成。事务还没有提交，如果这个时候有其他的进程拿到锁了查询的时候订单数量一样为0。该方法不行
+
+@Transactional
+public  Result createVoucherOrder(Long voucherId) {
+	Long userId = UserHolder.getUser().getId();
+	synchronized(userId.toString().intern()){
+         // 创建订单
+    }
+}
+```
+
+
+```java
+// 在创建订单这个任务结束之后，再释放锁。这样事务已经提交，保存到数据库了。
+
+Long userId = UserHolder.getUser().getId();
+synchronized (userId.toString().intern()){
+    // 获取 代理对象
+    IVoucherService proxy = (IVoucherService) AopContext.currentProxy();
+    return  proxy.createVoucherOrder(voucherId);
+
+}
+```
+
+
+
+**注意**
+
+1. 我们直接使用userId.toString() 他拿到的对象实际上是不同的对象，new出来的对象，我们使用锁必须保证锁必须是同一把，所以我们需要使用intern()方法。
+
+   由于使用了intern()方法，从常量池中拿到和userid相同的字符串，保证对象是唯一的。
+
+2. 事务想要生效，还得利用代理来生效，所以这个地方，我们需要获得原始的事务对象， 来操作事务。（学习解决事务失效相关知识）
+
+   1. 引入依赖
+
+      ```xml
+      <!-- 事务失效解决 -->
+      <dependency>
+          <groupId>org.aspectj</groupId>
+          <artifactId>aspectjweaver</artifactId>
+      </dependency>
+      ```
+
+   2. 启动类开启相关注解@EnableAspectJAutoProxy(exposeProxy = true)
+
+      ```java
+      @MapperScan("com.hmdp.mapper")
+      @EnableAspectJAutoProxy(exposeProxy = true)
+      @SpringBootApplication
+      public class HmDianPingApplication {
+      
+          public static void main(String[] args) {
+              SpringApplication.run(HmDianPingApplication.class, args);
+          }
+      
+      }
+      ```
+
+3. **踩坑**：记得关闭seckillVoucher函数的事务注解，否则他要等所有线程都执行成功才回写入数据库，但是一人一单失效。
+
+
+
+完整代码实现
+
+```java
+@Override
+public Result seckillVoucher(Long voucherId) {
+    SeckillVoucher voucher = seckillVoucherService.getById(voucherId);
+    if (voucher.getBeginTime().isAfter(LocalDateTime.now())) {
+        return Result.fail("抢购时间未到。");
+    }
+
+    if (voucher.getEndTime().isBefore(LocalDateTime.now())) {
+        return Result.fail("抢购已结束。");
+    }
+    if (seckillVoucherService.getById(voucherId).getStock() < 1) {
+        return Result.fail("优惠券已经抢完了。");
+    }
+
+
+    Long userId = UserHolder.getUser().getId();
+    synchronized (userId.toString().intern()){
+        // 获取 代理对象
+        IVoucherService proxy = (IVoucherService) AopContext.currentProxy();
+        return  proxy.createVoucherOrder(voucherId);
+
+    }
+
+}
+```
+
+```java
+@Transactional
+public  Result createVoucherOrder(Long voucherId) {
+
+    Long userId = UserHolder.getUser().getId();
+
+    // 5.1.查询订单
+    int count = voucherOrderService.query().eq("user_id", userId).eq("voucher_id", voucherId).count();
+    // 5.2.判断是否存在
+    if (count > 0) {
+        // 用户已经购买过了
+        return Result.fail("用户已经购买过一次！");
+    }
+
+    // 6.扣减库存
+    boolean success = seckillVoucherService.update()
+            .setSql("stock = stock - 1") // set stock = stock - 1
+            .eq("voucher_id", voucherId).gt("stock", 0) // where id = ? and stock > 0
+            .update();
+    if (!success) {
+        // 扣减失败
+        return Result.fail("库存不足！");
+    }
+
+    // 7.创建订单
+    VoucherOrder voucherOrder = new VoucherOrder();
+    // 7.1.订单id
+    long orderId = redisIdWorker.nextId("order");
+    voucherOrder.setId(orderId);
+    // 7.2.用户id
+    voucherOrder.setUserId(userId);
+    // 7.3.代金券id
+    voucherOrder.setVoucherId(voucherId);
+    voucherOrderService.save(voucherOrder);
+
+
+    // 7.返回订单id
+    return Result.ok(voucherId);
+}
+```
+
+### 集群环境下悲观锁失效
+
+不同tomcat中jvm没有互相通信导致的。
+
+在集群环境下，部署了多个tomcat，每个tomcat都有一个属于自己的jvm，那么假设在服务器A的tomcat内部，有两个线程，这两个线程由于使用的是同一份代码，那么他们的锁对象是同一个，是可以实现互斥的，但是如果现在是服务器B的tomcat内部，又有两个线程，但是他们的锁对象写的虽然和服务器A一样，但是锁对象却不是同一个，所以线程3和线程4可以实现互斥，但是却无法和线程1和线程2实现互斥，这就是 集群环境下，syn锁失效的原因，在这种情况下，我们就需要使用分布式锁来解决这个问题。
+
+![image-20230731155536564](./assets/image-20230731155536564.png)
+
+
+
+模拟集群环境
+
+更改nginx配置，重载配置nginx.exe -s reload
+
+```
+upstream backend {
+    server 127.0.0.1:8081 max_fails=5 fail_timeout=10s weight=1;
+    server 127.0.0.1:8082 max_fails=5 fail_timeout=10s weight=1;
+}  
+```
+
+启动两个springboot项目，端口分别为8081 和 8082
+
+![image-20230731160954767](./assets/image-20230731160954767.png)
