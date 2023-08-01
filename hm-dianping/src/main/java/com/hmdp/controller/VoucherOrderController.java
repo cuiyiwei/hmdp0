@@ -24,7 +24,7 @@ public class VoucherOrderController {
     @Resource
     private IVoucherService iVoucherService;
     @PostMapping("seckill/{id}")
-    public Result seckillVoucher(@PathVariable("id") Long voucherId) {
+    public Result seckillVoucher(@PathVariable("id") Long voucherId) throws InterruptedException {
 
         return iVoucherService.seckillVoucher(voucherId);
     }

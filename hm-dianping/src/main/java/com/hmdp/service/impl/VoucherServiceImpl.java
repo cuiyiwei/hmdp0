@@ -2,6 +2,7 @@ package com.hmdp.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.config.RedissonConfig;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.Voucher;
 import com.hmdp.entity.VoucherOrder;
@@ -12,14 +13,21 @@ import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.hmdp.service.IVoucherService;
 import com.hmdp.utils.RedisIdWorker;
+import com.hmdp.utils.SimpleRedisLock;
 import com.hmdp.utils.UserHolder;
+import io.lettuce.core.RedisClient;
+import org.omg.CORBA.PRIVATE_MEMBER;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.aop.framework.AopContext;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * <p>
@@ -37,9 +45,9 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     @Resource
     private IVoucherOrderService voucherOrderService;
 
-    @Resource
-    private VoucherOrderMapper voucherOrderMapper;
 
+    @Resource
+    private RedissonClient redissonClient;
     @Resource
     private RedisIdWorker redisIdWorker;
 
@@ -66,7 +74,7 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     }
 
     @Override
-    public Result seckillVoucher(Long voucherId) {
+    public Result seckillVoucher(Long voucherId) throws InterruptedException {
         SeckillVoucher voucher = seckillVoucherService.getById(voucherId);
         if (voucher.getBeginTime().isAfter(LocalDateTime.now())) {
             return Result.fail("抢购时间未到。");
@@ -81,11 +89,22 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
 
 
         Long userId = UserHolder.getUser().getId();
-        synchronized (userId.toString().intern()){
+        RLock lock = redissonClient.getLock("lock:seckillVoucher:" + userId);
+        boolean isLock = lock.tryLock(1,20, TimeUnit.SECONDS);
+
+        //加锁失败
+        if (!isLock) {
+            return Result.fail("不允许重复下单");
+        }
+
+        try {
+            //获取代理对象(事务)
             // 获取 代理对象
             IVoucherService proxy = (IVoucherService) AopContext.currentProxy();
             return  proxy.createVoucherOrder(voucherId);
-
+        } finally {
+            //释放锁
+            lock.unlock();
         }
 
     }

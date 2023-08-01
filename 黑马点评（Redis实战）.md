@@ -1209,3 +1209,362 @@ upstream backend {
 启动两个springboot项目，端口分别为8081 和 8082
 
 ![image-20230731160954767](./assets/image-20230731160954767.png)
+
+
+
+
+
+## 分布式锁
+
+### 基本原理和实现方式对比
+
+分布式锁：满足分布式系统或集群模式下多进程可见并且互斥的锁。
+
+![image-20230801142554967](./assets/image-20230801142554967.png)
+
+可见性：多个线程都能看到相同的结果
+
+互斥：互斥是分布式锁的最基本的条件，使得程序串行执行
+
+高可用：程序不易崩溃，时时刻刻都保证较高的可用性
+
+高性能：由于加锁本身就让性能降低，所有对于分布式锁本身需要他就较高的加锁性能和释放锁性能
+
+安全性：安全也是程序中必不可少的一环
+
+
+
+**常见的分布式锁有三种**
+
+Mysql：mysql本身就带有锁机制，但是由于mysql性能本身一般，所以采用分布式锁的情况下，其实使用mysql作为分布式锁比较少见
+
+Redis：redis作为分布式锁是非常常见的一种使用方式，现在企业级开发中基本都使用redis或者zookeeper作为分布式锁，利用setnx这个方法，如果插入key成功，则表示获得到了锁，如果有人插入成功，其他人插入失败则表示无法获得到锁，利用这套逻辑来实现分布式锁
+
+Zookeeper：zookeeper也是企业级开发中较好的一个实现分布式锁的方案（后续补充相关知识点）
+
+![image-20230801142641636](./assets/image-20230801142641636.png)
+
+### 使用redis实现分布式锁
+
+实现分布式锁时需要实现的两个**基本方法**：
+
+* 获取锁：
+
+  * 互斥：确保只能有一个线程获取锁
+  * 非阻塞：尝试一次，成功返回true，失败返回false
+
+* 释放锁：
+
+  * 手动释放
+  * 超时释放：获取锁时添加一个超时时间。（防止有的进程获取到锁之后崩溃了没有释放锁，造成资源一直未释放）
+
+
+
+#### **Redis分布式锁误删情况**
+
+**一句话：进程卡顿，自己的锁超时释放了，主动释放锁的时候释放了其他进程的锁**
+
+持有锁的线程在锁的内部出现了阻塞，导致他的锁自动释放，这时其他线程，线程2来尝试获得锁，就拿到了这把锁，然后线程2在持有锁执行过程中，线程1反应过来，继续执行，而线程1执行过程中，走到了删除锁逻辑，此时就会把本应该属于线程2的锁进行删除，这就是误删别人锁的情况说明。
+
+![image-20230801143028474](./assets/image-20230801143028474.png)
+
+**解决方案**：获取锁的时候，对应的value是自己的进程标识，为了区分不同jvm中的进程id，使用UUID来区分
+
+![image-20230801143259383](./assets/image-20230801143259383.png)
+
+**代码实现**：
+
+ILock接口
+
+```java
+public interface ILock {
+
+    /**
+     * 尝试获取锁
+     * @param timeoutSec, 持有锁的最长时间，过期自动释放
+     * @return
+     */
+    boolean tryLock(long timeoutSec);
+
+    void unlock();
+}
+```
+
+锁的实现类
+
+```java
+public class SimpleRedisLock implements  ILock {
+
+    private StringRedisTemplate stringRedisTemplate;
+    private String lockName;
+
+    public SimpleRedisLock(StringRedisTemplate stringRedisTemplate, String lockName) {
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.lockName = lockName;
+    }
+
+
+
+    private static final String KEY_PREFIX="lock:";
+    private static final String ID_PREFIX = UUID.randomUUID().toString(true) + "-";
+    @Override
+    public boolean tryLock(long timeoutSec) {
+        String threadId = ID_PREFIX + Thread.currentThread().getId();
+        Boolean success = stringRedisTemplate.opsForValue().setIfAbsent(KEY_PREFIX + lockName, threadId, timeoutSec, TimeUnit.SECONDS);
+        return Boolean.TRUE.equals(success);
+    }
+
+    @Override
+    public void unlock() {
+        String redisValue = stringRedisTemplate.opsForValue().get(KEY_PREFIX + lockName);
+
+        // 获取线程标示
+        String threadId = ID_PREFIX + Thread.currentThread().getId();
+
+        if( !redisValue.equals(threadId)) {
+            return;
+        }
+
+        stringRedisTemplate.delete(KEY_PREFIX + lockName);
+
+    }
+}
+```
+
+使用锁
+
+```java
+@Override
+public Result seckillVoucher(Long voucherId) {
+    SeckillVoucher voucher = seckillVoucherService.getById(voucherId);
+    if (voucher.getBeginTime().isAfter(LocalDateTime.now())) {
+        return Result.fail("抢购时间未到。");
+    }
+
+    if (voucher.getEndTime().isBefore(LocalDateTime.now())) {
+        return Result.fail("抢购已结束。");
+    }
+    if (seckillVoucherService.getById(voucherId).getStock() < 1) {
+        return Result.fail("优惠券已经抢完了。");
+    }
+
+
+    Long userId = UserHolder.getUser().getId();
+    SimpleRedisLock lock = new SimpleRedisLock(stringRedisTemplate, "seckillVoucher:" + userId);
+    boolean isLock = lock.tryLock(1200);
+
+    //加锁失败
+    if (!isLock) {
+        return Result.fail("不允许重复下单");
+    }
+
+    try {
+        //获取代理对象(事务)
+        // 获取 代理对象
+        IVoucherService proxy = (IVoucherService) AopContext.currentProxy();
+        return  proxy.createVoucherOrder(voucherId);
+    } finally {
+        //释放锁
+        lock.unlock();
+    }
+
+}
+```
+
+#### 分布式锁的原子性问题
+
+**一句话：确认该锁属于自己后，进程卡顿，锁过期，然后删锁，删掉了别人的锁。**
+
+线程1现在持有锁之后，在执行业务逻辑过程中，他正准备删除锁，而且已经走到了条件判断的过程中，比如他已经拿到了当前这把锁确实是属于他自己的，正准备删除锁，但是此时他的锁到期了，那么此时线程2进来，但是线程1他会接着往后执行，当他卡顿结束后，他直接就会执行删除锁那行代码，相当于条件判断并没有起到作用，这就是删锁时的原子性问题，之所以有这个问题，是因为线程1的拿锁，比锁，删锁，实际上并不是原子性的，我们要防止刚才的情况发生。
+
+![image-20230801145414706](./assets/image-20230801145414706.png)
+
+**解决方案**：使用Lua脚本实现比较锁和释放锁两个动作的一致性
+
+unlock.lua 脚本，放在resource路径下
+
+![image-20230801151703671](./assets/image-20230801151703671.png)
+
+```lua
+-- 这里的 KEYS[1] 就是锁的key，这里的ARGV[1] 就是当前线程标示
+-- 获取锁中的标示，判断是否与当前线程标示一致
+if (redis.call('GET', KEYS[1]) == ARGV[1]) then
+  -- 一致，则删除锁
+  return redis.call('DEL', KEYS[1])
+end
+-- 不一致，则直接返回
+return 0
+```
+
+修改unlock函数
+
+```java
+// 类初始化的时候就加载lua脚本，减少io次数
+private static final DefaultRedisScript<Long> UNLOCK_SCRIPT;
+static {
+    UNLOCK_SCRIPT = new DefaultRedisScript<>();
+    UNLOCK_SCRIPT.setLocation(new ClassPathResource("unlock.lua"));
+    UNLOCK_SCRIPT.setResultType(Long.class);
+}
+
+
+ /**
+ * 使用lua脚本释放锁，不存在原子性问题
+ */
+@Override
+public void unlock() {
+    // 调用lua脚本
+    stringRedisTemplate.execute(
+            UNLOCK_SCRIPT,
+            Collections.singletonList(KEY_PREFIX + lockName),
+            ID_PREFIX + Thread.currentThread().getId());
+}
+```
+
+
+
+#### 总结
+
+1. 利用添加过期时间，防止死锁问题的发生，
+
+2. 但是有了过期时间之后，可能出现误删别人锁的问题，这个问题我们开始是利用删之前 通过拿锁，比锁，删锁这个逻辑来解决的，也就是删之前判断一下当前这把锁是否是属于自己的，
+
+3. 但是现在还有原子性问题，也就是我们没法保证拿锁比锁删锁是一个原子性的动作，最后通过lua表达式来解决这个问题
+
+
+
+## 分布式锁-redission
+
+### 基于setnx实现的分布式锁存在问题
+
+**重入问题**：重入问题是指 获得锁的线程可以再次进入到相同的锁的代码块中，可重入锁的意义在于防止死锁，
+
+**不可重试**：是指目前的分布式只能尝试一次，我们认为合理的情况是：当线程在获得锁失败后，他应该能再次尝试获得锁。
+
+**超时释放：**我们在加锁时增加了过期时间，这样的我们可以防止死锁，但是如果卡顿的时间超长，虽然我们采用了lua表达式防止删锁的时候，误删别人的锁，但是毕竟没有锁住，有安全隐患
+
+**主从一致性：** 如果Redis提供了主从集群，当我们向集群写数据时，主机需要异步的将数据同步给从机，而万一在同步过去之前，主机宕机了，就会出现死锁问题。
+
+![image-20230801155811629](./assets/image-20230801155811629.png)
+
+### 分布式锁-Redission简单介绍
+
+Redisson是一个在Redis的基础上实现的Java驻内存数据网格（In-Memory Data Grid）。它不仅提供了一系列的分布式的Java常用对象，还提供了许多分布式服务，其中就包含了各种分布式锁的实现。
+
+引入依赖
+
+```java
+<dependency>
+	<groupId>org.redisson</groupId>
+	<artifactId>redisson</artifactId>
+	<version>3.13.6</version>
+</dependency>
+```
+
+配置客户端（修改为自己redis的相关配置）
+
+```java
+@Configuration
+public class RedissonConfig {
+
+    @Bean
+    public RedissonClient redissonClient(){
+        // 配置
+        Config config = new Config();
+        config.useSingleServer().setAddress("redis://****ip****:****port****")
+            .setPassword("****psw****");
+        // 创建RedissonClient对象
+        return Redisson.create(config);
+    }
+}
+```
+使用分布式锁
+
+```java
+@Resource
+private RedissonClient redissonClient;
+
+@Override
+public Result seckillVoucher(Long voucherId) {
+    SeckillVoucher voucher = seckillVoucherService.getById(voucherId);
+    if (voucher.getBeginTime().isAfter(LocalDateTime.now())) {
+        return Result.fail("抢购时间未到。");
+    }
+
+    if (voucher.getEndTime().isBefore(LocalDateTime.now())) {
+        return Result.fail("抢购已结束。");
+    }
+    if (seckillVoucherService.getById(voucherId).getStock() < 1) {
+        return Result.fail("优惠券已经抢完了。");
+    }
+
+
+    Long userId = UserHolder.getUser().getId();
+    RLock lock = redissonClient.getLock("lock:seckillVoucher:" + userId);
+    boolean isLock = lock.tryLock(1,20, TimeUnit.SECONDS);
+
+    //加锁失败
+    if (!isLock) {
+        return Result.fail("不允许重复下单");
+    }
+
+    try {
+        //获取代理对象(事务)
+        // 获取 代理对象
+        IVoucherService proxy = (IVoucherService) AopContext.currentProxy();
+        return  proxy.createVoucherOrder(voucherId);
+    } finally {
+        //释放锁
+        lock.unlock();
+    }
+
+}
+```
+
+### 可重入锁原理
+
+用一个变量记录该线程重入这把锁的次数，用redis中的hash结构实现。每次拿到锁计数器加一，只有当计数器为0时才回释放锁。
+
+![image-20230801161342036](./assets/image-20230801161342036.png)
+
+### 重试和超时释放
+
+重试：不是一直无条件的重试，利用信号量和PubSub功能实现等待、唤醒
+
+超时续约：利用watchDog，每隔一段时间（releaseTime / 3），重置超时时间
+
+![image-20230801161752805](./assets/image-20230801161752805.png)
+
+### 主从一致性问题
+
+**一句话：主节点失效，主节点的锁信息未同步到从节点造成的问题。采用 锁存放在所有节点中，只有每个节点都拿到锁才算获得到锁的方式解决。**
+
+为了提高redis的可用性，我们会搭建集群或者主从，现在以主从为例
+
+此时我们去写命令，写在主机上， 主机会将数据同步给从机，但是假设在主机还没有来得及把数据写入到从机去的时候，此时主机宕机，哨兵会发现主机宕机，并且选举一个slave变成master，而此时新的master中实际上并没有锁信息，此时锁信息就已经丢掉了。
+
+![image-20230801162337178](./assets/image-20230801162337178.png)
+
+为了解决这个问题，redission提出来了MutiLock锁，使用这把锁咱们就不使用主从了，每个节点的地位都是一样的， 这把锁加锁的逻辑需要写入到每一个主丛节点上，只有所有的服务器都写入成功，此时才是加锁成功，假设现在某个节点挂了，那么他去获得锁的时候，只要有一个节点拿不到，都不能算是加锁成功，就保证了加锁的可靠性。
+
+![image-20230801162330770](./assets/image-20230801162330770.png)
+
+### 总结
+
+1）不可重入Redis分布式锁：
+
+​	原理：利用setnx的互斥性；利用ex避免死锁；释放锁时判断线程标示
+
+​	缺陷：不可重入、无法重试、锁超时失效
+
+2）可重入的Redis分布式锁：
+
+​	原理：利用hash结构，记录线程标示和重入次数；利用watchDog延续锁时间；利用信号量控制锁重试等待
+
+​	缺陷：redis宕机引起锁失效问题
+
+3）Redisson的multiLock：
+
+​	原理：多个独立的Redis节点，必须在所有节点都获取重入锁，才算获取锁成功
+
+​	缺陷：运维成本高、实现复杂
