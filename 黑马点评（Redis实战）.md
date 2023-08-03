@@ -1568,3 +1568,221 @@ public Result seckillVoucher(Long voucherId) {
 ​	原理：多个独立的Redis节点，必须在所有节点都获取重入锁，才算获取锁成功
 
 ​	缺陷：运维成本高、实现复杂
+
+
+
+## 秒杀优化
+
+下单流程：
+
+当用户发起请求，此时会请求nginx，nginx会访问到tomcat，而tomcat中的程序，会进行串行操作，分成如下几个步骤
+
+1、查询优惠卷
+
+2、判断秒杀库存是否足够
+
+3、查询订单
+
+4、校验是否是一人一单
+
+5、扣减库存
+
+6、创建订单
+
+问题分析：扣减库存和创建订单是写数据库的操作，较为耗时，用户多次下单的时候会等待拿到锁的线程写完数据库才能继续判断，但是我们只要判断成功用户能够下单，后面就扣减库存和创建订单一定会去执行。
+
+解决方案：前4步操作我们交给redis去完成，最后两步操作我们交给异步queue。只要判断能够下单之后，直接返回前端成功。
+
+![image-20230803153449433](./assets/image-20230803153449433.png)
+
+### 使用redis判断下单资格
+
+新增秒杀卷的同时，将秒杀券信息存入redis中
+
+```java
+@Override
+@Transactional
+public void addSeckillVoucher(Voucher voucher) {
+    // 保存优惠券
+    save(voucher);
+    // 保存秒杀信息
+    SeckillVoucher seckillVoucher = new SeckillVoucher();
+    seckillVoucher.setVoucherId(voucher.getId());
+    seckillVoucher.setStock(voucher.getStock());
+    seckillVoucher.setBeginTime(voucher.getBeginTime());
+    seckillVoucher.setEndTime(voucher.getEndTime());
+
+
+    // 保存秒杀库存到Redis中
+    stringRedisTemplate.opsForValue().set(SECKILL_STOCK_KEY + voucher.getId(), voucher.getStock().toString());
+    seckillVoucherService.save(seckillVoucher);
+}
+```
+
+编写lua脚本，判断下单资格
+
+```lua
+local voucherId = ARGV[1]
+local userId = ARGV[2]
+
+local stockKey = 'seckill:stock:' .. voucherId
+local orderKey = 'seckill:users:' .. voucherId
+
+if(tonumber(redis.call('get', stockKey)) <= 0) then
+    -- 库存不足，返回1
+    return 1
+end
+
+if(redis.call('sismember', orderKey, userId) == 1) then
+    -- 存在，说明是重复下单，返回2
+    return 2
+end
+
+
+-- 扣库存 incrby stockKey -1
+redis.call('incrby', stockKey, -1)
+-- 下单（保存用户）sadd orderKey userId
+redis.call('sadd', orderKey, userId)
+
+return 0
+```
+
+执行lua脚本
+
+```java
+private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
+static {
+    SECKILL_SCRIPT = new DefaultRedisScript<>();
+    SECKILL_SCRIPT.setLocation(new ClassPathResource("can_seckill.lua"));
+    SECKILL_SCRIPT.setResultType(Long.class);
+}
+
+@Override
+public Result seckillVoucher(Long voucherId) throws InterruptedException {
+
+    Long userId = UserHolder.getUser().getId();
+    long orderId = redisIdWorker.nextId("order");
+    Long result = stringRedisTemplate.execute(
+            SECKILL_SCRIPT,
+            Collections.emptyList(),
+            voucherId.toString(), userId.toString(), String.valueOf(orderId)
+    );
+    int r = result.intValue();
+    if (r != 0) {
+        return Result.fail(r == 1 ? "库存不足" : "不能重复下单");
+    }
+
+    // 保存阻塞队列
+    VoucherOrder voucherOrder = new VoucherOrder();
+    voucherOrder.setId(orderId);
+    voucherOrder.setUserId(userId);
+    voucherOrder.setVoucherId(voucherId);
+    orderTasks.add(voucherOrder);
+
+    //获取代理对象
+    proxy = (IVoucherService) AopContext.currentProxy();
+
+    return Result.ok(orderId);
+
+}
+```
+
+
+
+### 基于阻塞队列实现下单
+
+```java
+//异步处理线程池
+private static  final ExecutorService SECKILL_ORDER_EXECUTOR = Executors.newSingleThreadExecutor();
+//由于是异步 所以不能通过进程获得代理，
+private IVoucherService proxy;
+// 阻塞队列
+private BlockingQueue<VoucherOrder> orderTasks =new ArrayBlockingQueue<>(1024 * 1024);
+
+//在类初始化之后执行，因为当这个类初始化好了之后，随时都是有可能要执行的
+@PostConstruct
+private void init() {
+    SECKILL_ORDER_EXECUTOR.submit(new VoucherOrderHandler());
+}
+
+// 用于线程池处理的任务
+// 当初始化完毕后，就会去从对列中去拿信息
+private class VoucherOrderHandler implements Runnable {
+
+    @Override
+    public void run() {
+        while (true) {
+            try {
+                // 1.获取队列中的订单信息
+                VoucherOrder voucherOrder = orderTasks.take();
+                // 2.创建订单
+                handleVoucherOrder(voucherOrder);
+            } catch (Exception e) {
+                log.error("处理订单异常", e);
+            }
+        }
+    }
+
+    private void handleVoucherOrder(VoucherOrder voucherOrder) {
+
+        Long userId = voucherOrder.getUserId();
+
+        RLock lock = redissonClient.getLock(LOCK_SECKILLVOUCHER + userId);
+        boolean isLock = false;
+        try {
+            isLock = lock.tryLock(1,20, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
+        }
+
+        //加锁失败
+        if (!isLock) {
+            // 获取锁失败，直接返回失败或者重试
+            log.error("不允许重复下单！");
+            return;
+        }
+
+        try {
+             proxy.createVoucherOrder(voucherOrder);
+        } finally {
+            //释放锁
+            lock.unlock();
+        }
+    }
+}
+
+
+
+
+// 由于是异步创建订单，所以需要对之前的函数进行改造。userid需要冲voucherOrder拿到
+@Transactional
+public  void createVoucherOrder(VoucherOrder voucherOrder) {
+
+    Long userId = voucherOrder.getUserId();
+    Long voucherId = voucherOrder.getVoucherId();
+
+    // 5.1.查询订单
+    int count = voucherOrderService.query().eq("user_id", userId).eq("voucher_id", voucherId).count();
+    // 5.2.判断是否存在
+    if (count > 0) {
+        // 用户已经购买过了
+        log.error("用户已经购买过了");
+        return ;
+    }
+
+    // 6.扣减库存
+    boolean success = seckillVoucherService.update()
+            .setSql("stock = stock - 1") // set stock = stock - 1
+            .eq("voucher_id", voucherId).gt("stock", 0) // where id = ? and stock > 0
+            .update();
+    if (!success) {
+        // 扣减失败
+        log.error("库存不足");
+        return ;
+    }
+
+    voucherOrderService.save(voucherOrder);
+
+}
+
+```
