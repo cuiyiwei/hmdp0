@@ -1754,7 +1754,7 @@ private class VoucherOrderHandler implements Runnable {
 
 
 
-// 由于是异步创建订单，所以需要对之前的函数进行改造。userid需要冲voucherOrder拿到
+// 由于是异步创建订单，所以需要对之前的函数进行改造。userid需要从voucherOrder拿到
 @Transactional
 public  void createVoucherOrder(VoucherOrder voucherOrder) {
 
@@ -1786,3 +1786,265 @@ public  void createVoucherOrder(VoucherOrder voucherOrder) {
 }
 
 ```
+
+缺点：
+
+1. 阻塞队列大小有限制
+2. 读取之后如果处理出错会丢失信息
+3. 如果程序宕机，队列数据丢失
+
+
+
+## Redis消息队列
+
+### 基于List实现消息队列
+
+**基于List结构模拟消息队列**
+
+消息队列（Message Queue），字面意思就是存放消息的队列。而Redis的list数据结构是一个双向链表，很容易模拟出队列效果。
+
+队列是入口和出口不在一边，因此我们可以利用：LPUSH 结合 RPOP、或者 RPUSH 结合 LPOP来实现。
+不过要注意的是，当队列中没有消息时RPOP或LPOP操作会返回null，并不像JVM的阻塞队列那样会阻塞并等待消息。因此这里应该使用BRPOP或者BLPOP来实现阻塞效果。
+
+![image-20230809161831486](./assets/image-20230809161831486.png)
+
+基于List的消息队列有哪些优缺点？
+优点：
+
+* 利用Redis存储，不受限于JVM内存上限
+* 基于Redis的持久化机制，数据安全性有保证
+* 可以满足消息有序性
+
+缺点：
+
+* 无法避免消息丢失
+* 只支持单消费者
+
+### 基于PubSub的消息队列
+
+PubSub（发布订阅）是Redis2.0版本引入的消息传递模型。顾名思义，消费者可以订阅一个或多个channel，生产者向对应channel发送消息后，所有订阅者都能收到相关消息。
+
+ SUBSCRIBE channel [channel] ：订阅一个或多个频道
+ PUBLISH channel msg ：向一个频道发送消息
+ PSUBSCRIBE pattern[pattern] ：订阅与pattern格式匹配的所有频道
+
+![image-20230809161853273](./assets/image-20230809161853273.png)
+
+基于PubSub的消息队列有哪些优缺点？
+优点：
+
+* 采用发布订阅模型，支持多生产、多消费
+
+缺点：
+
+* 不支持数据持久化
+* 无法避免消息丢失
+* 消息堆积有上限，超出时数据丢失
+
+### 基于Stream的消息队列
+
+Stream 是 Redis 5.0 引入的一种新数据类型，可以实现一个功能非常完善的消息队列。
+
+> XADD key ID field value [field value ...]
+
+![image-20230809162218533](./assets/image-20230809162218533.png)
+
+> XREAD [COUNT count] [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
+
+![image-20230809162309888](./assets/image-20230809162309888.png)
+
+
+
+
+
+**消费者组**：将多个消费者划分到一个组中，监听同一个队列。
+
+![image-20230809162425362](./assets/image-20230809162425362.png)
+
+
+
+**创建消费者组**
+
+```
+XGROUP CREATE key groupName ID [MKSTREAM]
+```
+
+key：队列名称
+groupName：消费者组名称
+ID：起始ID标示，$代表队列中最后一个消息，0则代表队列中第一个消息
+MKSTREAM：队列不存在时自动创建队列
+其它常见命令：
+
+ **删除指定的消费者组**
+
+```java
+XGROUP DESTORY key groupName
+```
+
+ **给指定的消费者组添加消费者**
+
+```java
+XGROUP CREATECONSUMER key groupname consumername
+```
+
+ **删除消费者组中的指定消费者**
+
+```java
+XGROUP DELCONSUMER key groupname consumername
+```
+
+**从消费者组读取消息**
+
+```java
+XREADGROUP GROUP group consumer [COUNT count] [BLOCK milliseconds] [NOACK] STREAMS key [key ...] ID [ID ...]
+```
+
+* group：消费组名称
+* consumer：消费者名称，如果消费者不存在，会自动创建一个消费者
+* count：本次查询的最大数量
+* BLOCK milliseconds：当没有消息时最长等待时间
+* NOACK：无需手动ACK，获取到消息后自动确认
+* STREAMS key：指定队列名称
+* ID：获取消息的起始ID：
+
+">"：从下一个未消费的消息开始
+其它：根据指定id从pending-list中获取已消费但未确认的消息，例如0，是从pending-list中的第一个消息开始
+
+**特点：**
+
+* 消息可回溯
+* 可以多消费者争抢消息，加快消费速度
+* 可以阻塞读取
+* 没有消息漏读的风险
+* 有消息确认机制，保证消息至少被消费一次
+
+
+
+### Redis中三种消息队列的对比
+
+![image-20230809162722252](./assets/image-20230809162722252.png)
+
+
+
+### 基于Redis的Stream结构作为消息队列，实现异步秒杀下单
+
+修改判断秒杀资格的lua脚本，增加  讲订单信息加入stream中的语句
+
+```lua
+local voucherId = ARGV[1]
+local userId = ARGV[2]
+-- 新增
+local orderId = ARGV[3]
+
+local stockKey = 'seckill:stock:' .. voucherId
+local orderKey = 'seckill:users:' .. voucherId
+
+if(tonumber(redis.call('get', stockKey)) <= 0) then
+    -- 库存不足，返回1
+    return 1
+end
+
+if(redis.call('sismember', orderKey, userId) == 1) then
+    -- 存在，说明是重复下单，返回2
+    return 2
+end
+
+
+-- 扣库存 incrby stockKey -1
+redis.call('incrby', stockKey, -1)
+-- 下单（保存用户）sadd orderKey userId
+redis.call('sadd', orderKey, userId)
+-- 发送消息到队列中， XADD stream.orders * k1 v1 k2 v2 ...
+redis.call('xadd', 'stream.orders', '*', 'userId', userId, 'voucherId', voucherId, 'id', orderId)
+return 0
+```
+
+修改线程保存订单的逻辑
+
+```java
+private class VoucherOrderHandler implements Runnable {
+
+    @Override
+    public void run() {
+        while (true) {
+            try {
+                handleFromRedisMQ();
+            } catch (Exception e) {
+                log.error("处理订单异常,从pending-list重新处理", e);
+                handlePendingList();
+            }
+        }
+    }
+
+    private  void handleFromRedisMQ(){
+        // 从redis消息队列中获取队列中的订单信息
+        // XREADGROUP GROUP g1 c1 COUNT 1 BLOCK 2000 STREAMS s1 >
+        List<MapRecord<String, Object, Object>> orderList = stringRedisTemplate.opsForStream().read(
+                // 消费者的组名，以及成员名
+                Consumer.from("g1", "c1"),
+                // 堵塞消费一个，最多阻塞2秒
+                StreamReadOptions.empty().count(1).block(Duration.ofSeconds(2)),
+                // 队列名，ReadOffset.lastConsumed()指定">",也就是消息队列的头
+                StreamOffset.create("stream.orders", ReadOffset.lastConsumed())
+        );
+        if( orderList == null || orderList.size() <= 0) return;
+
+        // 解析数据
+
+        Map<Object, Object> order = orderList.get(0).getValue();
+        for (Map.Entry<Object, Object> objectObjectEntry : order.entrySet()) {
+            System.out.println("objectObjectEntry = " + objectObjectEntry);
+        }
+        VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(order, new VoucherOrder(), true);
+
+        System.out.println("voucherOrder = " + voucherOrder);
+        // 创建订单
+        handleVoucherOrder(voucherOrder);
+
+        // 发送确认消息
+        stringRedisTemplate.opsForStream().acknowledge("stream.orders", "g1",orderList.get(0).getId());
+    }
+    private void handlePendingList(){
+        while (true) {
+            try {
+                // 获取pending-list中的订单信息 XREADGROUP GROUP g1 c1 COUNT 1 BLOCK 2000 STREAMS s1 0
+                List<MapRecord<String, Object, Object>> list = stringRedisTemplate.opsForStream().read(
+                        Consumer.from("g1", "c1"),
+                        // 这里不再需要阻塞式的获取
+                        StreamReadOptions.empty().count(1),
+                        StreamOffset.create("stream.orders", ReadOffset.from("0"))
+                );
+
+                // 判断订单信息是否为空
+                if (list == null || list.isEmpty()) {
+                    // 如果为null，说明没有异常消息，结束循环
+                    break;
+                }
+                // 解析数据
+                MapRecord<String, Object, Object> record = list.get(0);
+                Map<Object, Object> value = record.getValue();
+                VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(value, new VoucherOrder(), true);
+                // 创建订单
+                createVoucherOrder(voucherOrder);
+                // 确认消息 XACK
+                stringRedisTemplate.opsForStream().acknowledge("stream.orders", "g1", record.getId());
+            } catch (Exception e) {
+                log.error("处理pendding订单异常", e);
+                try{
+                    Thread.sleep(2);
+                }catch(Exception e1){
+                    e1.printStackTrace();
+                }
+            }
+        }
+    }
+}
+```
+
+注意测试前先创建消息队列 以及组名
+
+```java
+XGROUP CREATE stream.orders g1 0 MKSTREAM
+#XGROUP CREATE 队列名称  组名称  起始id  MKSTREAM不存在则自动创建stream
+```
+
