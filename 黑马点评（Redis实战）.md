@@ -2048,3 +2048,114 @@ XGROUP CREATE stream.orders g1 0 MKSTREAM
 #XGROUP CREATE 队列名称  组名称  起始id  MKSTREAM不存在则自动创建stream
 ```
 
+
+
+## 达人探店
+
+### 发布探店笔记
+
+> 修改 `IMAGE_UPLOAD_DIR `字段为你nginx的地址，使得发布笔记的图片保存到你的nginx中
+
+![image-20230831103530264](./assets/image-20230831103530264.png)
+
+### 查询笔记详情
+
+修改BlogServiceImpl ，需要在返回的笔记中返回作者的相关信息queryAndSetBlogUser，和登录用户是否喜欢该笔记isBlogLiked
+
+```java
+@Override
+public Result queryBlogById(Long id) {
+    Blog blog = getById(id);
+    if ( blog == null){
+        return  Result.fail("笔记不存在！");
+    }
+
+    queryAndSetBlogUser(blog);
+    return Result.ok(blog);
+}
+
+private void queryAndSetBlogUser(Blog blog){
+    Long userId = blog.getUserId();
+    User user = userService.getById(userId);
+    blog.setName(user.getNickName());
+    blog.setIcon(user.getIcon());
+    isBlogLiked(blog);
+}
+
+private void isBlogLiked(Blog blog) {
+    // 1.获取登录用户
+    UserDTO user = UserHolder.getUser();
+    if (user == null) {
+        // 用户未登录，无需查询是否点赞
+        return;
+    }
+    Long userId = user.getId();
+    // 2.判断当前登录用户是否已经点赞
+    String key = BLOG_LIKED_KEY + blog.getId();
+    Double score = stringRedisTemplate.opsForZSet().score(key, userId.toString());
+    blog.setIsLike(score != null);
+}
+```
+
+### 笔记点赞以及点赞排行榜
+
+点赞分析：每人只能点赞一次，如果已经点赞，再次访问接口应该取消点赞
+
+点赞排行榜分析：显示最早点赞的五位用户的头像
+
+实现：使用redis中的sortedSet数据结构，存储的时候给用户id赋值当前的时间戳
+
+修改BlogServiceImpl 
+
+```java
+// 点赞部分功能实现
+@Override
+public Result likeBlog(Long id) {
+    Long userId = UserHolder.getUser().getId();
+    String key = BLOG_LIKED_KEY + id;
+
+    Double score = stringRedisTemplate.opsForZSet().score(key, userId.toString());
+    if( score != null){
+        // 点过赞了，取消点赞
+        boolean update = update().setSql("liked = liked -1").eq("id", id).update();
+        if(update){
+            stringRedisTemplate.opsForZSet().remove(key,userId.toString());
+        }
+
+    }else {
+        // 没有点过赞，则点赞
+        boolean update = update().setSql("liked = liked + 1").eq("id", id).update();
+        if( update ){
+            stringRedisTemplate.opsForZSet().add(key, String.valueOf(userId),System.currentTimeMillis());
+        }
+    }
+    return Result.ok();
+}
+
+
+
+// 点赞排行榜功能实现
+@Override
+public Result queryLikesById(Long id) {
+    String key = BLOG_LIKED_KEY + id;
+    // 查询点赞前5名
+    Set<String> likesTop5 = stringRedisTemplate.opsForZSet().range(key, 0, 4);
+
+    if (likesTop5 == null || likesTop5.isEmpty()) {
+        return Result.ok(Collections.emptyList());
+    }
+
+    // 解析出其中的用户id
+    List<Long> ids = likesTop5.stream().map(Long::valueOf).collect(Collectors.toList());
+    String idStr = StrUtil.join(",", ids);
+
+    // SELECT id,phone,password,nick_name,icon,create_time,update_time FROM tb_user WHERE (id IN (?)) ORDER BY FIELD(id,1010)
+    List<UserDTO> usersTop5 = userService.query().in("id", ids)
+            // 按照idStr的顺序返回
+            .last("ORDER BY FIELD(id," + idStr + ")").list()
+            .stream()
+            .map(user -> BeanUtil.copyProperties(user, UserDTO.class))
+            .collect(Collectors.toList());
+    return Result.ok(usersTop5);
+}
+```
