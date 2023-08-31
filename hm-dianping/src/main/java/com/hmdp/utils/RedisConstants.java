@@ -18,6 +18,7 @@ public class RedisConstants {
     public static final String SECKILL_USERS_KEY = "seckill:users:";
     public static final String LOCK_SECKILLVOUCHER = "lock:seckillVoucher:";
     public static final String BLOG_LIKED_KEY = "blog:liked:";
+    public static final String FOLLOW_KEY = "follow:";
     public static final String FEED_KEY = "feed:";
     public static final String SHOP_GEO_KEY = "shop:geo:";
     public static final String USER_SIGN_KEY = "sign:";

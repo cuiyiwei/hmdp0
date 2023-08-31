@@ -8,6 +8,10 @@
 
 配置Redis，修改密码
 
+> `XGROUP CREATE stream.orders g1 0 MKSTREAM` 
+>
+> 在redis客户端使用这个命令创建消息队列相关数据
+
 
 
 后端项目
@@ -15,6 +19,14 @@
 > 修改application_original.yaml  为  application.yaml 并且修改文件中关于数据库和Redis的配置
 
 ![image-20230721114107678](./assets/image-20230721114107678.png)
+
+> 修改 `IMAGE_UPLOAD_DIR `字段为你nginx的地址，使得发布笔记的图片保存到你的nginx中
+
+![image-20230831160214805](./assets/image-20230831160214805.png)
+
+
+
+
 
 
 
@@ -2159,3 +2171,270 @@ public Result queryLikesById(Long id) {
     return Result.ok(usersTop5);
 }
 ```
+
+## 好友关注
+
+在这个功能模块中，我们要实现对用户的关注、取消关注、获得共同关注以及获取关注用户的动态等功能。
+
+先补充如下代码
+
+```java
+// UserController 根据id查询用户
+@GetMapping("/{id}")
+public Result queryUserById(@PathVariable("id") Long userId){
+	// 查询详情
+	User user = userService.getById(userId);
+	if (user == null) {
+		return Result.ok();
+	}
+	UserDTO userDTO = BeanUtil.copyProperties(user, UserDTO.class);
+	// 返回
+	return Result.ok(userDTO);
+}
+
+// BlogController  根据id查询博主的探店笔记
+@GetMapping("/of/user")
+public Result queryBlogByUserId(
+		@RequestParam(value = "current", defaultValue = "1") Integer current,
+		@RequestParam("id") Long id) {
+	// 根据用户查询
+	Page<Blog> page = blogService.query()
+			.eq("user_id", id).page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
+	// 获取当前页数据
+	List<Blog> records = page.getRecords();
+	return Result.ok(records);
+}
+```
+
+
+
+### 关注功能
+
+```java
+// isFollow 根据这个字段判断关注还是取消关注，修改数据库并更新redis的粉丝列表
+@Override
+public Result follow(Long followUserId, Boolean isFollow) {
+    // 1.获取登录用户
+    Long userId = UserHolder.getUser().getId();
+    String key = FOLLOW_KEY + userId;
+    // 1.判断到底是关注还是取关
+    if (isFollow) {
+        // 2.关注，新增数据
+        Follow follow = new Follow();
+        follow.setUserId(userId);
+        follow.setFollowUserId(followUserId);
+        boolean isSuccess = save(follow);
+        if (isSuccess) {
+            // 把关注用户的id，放入redis的set集合 sadd userId followerUserId
+            stringRedisTemplate.opsForSet().add(key, followUserId.toString());
+        }
+
+    } else {
+        // 3.取关，删除 delete from tb_follow where user_id = ? and follow_user_id = ?
+        boolean isSuccess = remove(new QueryWrapper<Follow>()
+                .eq("user_id", userId).eq("follow_user_id", followUserId));
+
+        if (isSuccess) {
+            // 把关注用户的id，放入redis的set集合 sadd userId followerUserId
+            stringRedisTemplate.opsForSet().remove(key, followUserId.toString());
+        }
+    }
+    return Result.ok();
+}
+
+// 判断是够关注了改用户
+@Override
+public Result isFollow(Long followUserId) {
+    // 1.获取登录用户
+    Long userId = UserHolder.getUser().getId();
+    // 2.查询是否关注 select count(*) from tb_follow where user_id = ? and follow_user_id = ?
+    Integer count = query().eq("user_id", userId).eq("follow_user_id", followUserId).count();
+    // 3.判断
+    return Result.ok(count > 0);
+}
+```
+
+### 共同关注功能
+
+利用redis中set求交集的功能来实现共同关注
+
+`stringRedisTemplate.opsForSet().intersect(key1, key2);`
+
+```java
+@Override
+public Result followCommons(Long id) {
+    Long myId = UserHolder.getUser().getId();
+    String key1 = FOLLOW_KEY + myId;
+    String key2 = FOLLOW_KEY + id;
+    Set<String> commonSet = stringRedisTemplate.opsForSet().intersect(key1, key2);
+    if (commonSet == null || commonSet.isEmpty()) {
+        // 无交集
+        return Result.ok(Collections.emptyList());
+    }
+    List<Long> ids = commonSet.stream().map(Long::valueOf).collect(Collectors.toList());
+
+    // 查询共同关注用户的详细信息
+    List<UserDTO> users = userService.listByIds(ids)
+            .stream()
+            .map(user -> BeanUtil.copyProperties(user, UserDTO.class))
+            .collect(Collectors.toList());
+    return Result.ok(users);
+}
+```
+
+### Feed流
+
+当我们关注了用户后，这个用户发了动态，那么我们应该把这些数据推送给用户，这个需求，其实我们又把他叫做Feed流，关注推送也叫做Feed流，直译为投喂。为用户持续的提供“沉浸式”的体验，通过无限下拉刷新获取新的信息。
+
+对于传统的模式的内容解锁：我们是需要用户去通过搜索引擎或者是其他的方式去解锁想要看的内容
+
+![image-20230831155309152](./assets/image-20230831155309152.png)
+
+对于新型的Feed流的的效果：不需要我们用户再去推送信息，而是系统分析用户到底想要什么，然后直接把内容推送给用户，从而使用户能够更加的节约时间，不用主动去寻找。
+
+![image-20230831155316191](./assets/image-20230831155316191.png)
+
+Feed流的实现有两种模式：
+
+Feed流产品有两种常见模式：
+Timeline：不做内容筛选，简单的按照内容发布时间排序，常用于好友或关注。例如朋友圈
+
+* 优点：信息全面，不会有缺失。并且实现也相对简单
+* 缺点：信息噪音较多，用户不一定感兴趣，内容获取效率低
+
+智能排序：利用智能算法屏蔽掉违规的、用户不感兴趣的内容。推送用户感兴趣信息来吸引用户
+
+* 优点：投喂用户感兴趣信息，用户粘度很高，容易沉迷
+* 缺点：如果算法不精准，可能起到反作用
+  本例中的个人页面，是基于关注的好友来做Feed流，因此采用Timeline的模式。该模式的实现方案有三种：
+
+我们本次针对好友的操作，采用的就是Timeline的方式，只需要拿到我们关注用户的信息，然后按照时间排序即可
+
+，因此采用Timeline的模式。该模式的实现方案有三种：
+
+* 拉模式
+* 推模式
+* 推拉结合
+
+**拉模式**：也叫做读扩散
+
+该模式的核心含义就是：当张三和李四和王五发了消息后，都会保存在自己的邮箱中，假设赵六要读取信息，那么他会从读取他自己的收件箱，此时系统会从他关注的人群中，把他关注人的信息全部都进行拉取，然后在进行排序
+
+优点：比较节约空间，因为赵六在读信息时，并没有重复读取，而且读取完之后可以把他的收件箱进行清楚。
+
+缺点：比较延迟，当用户读取数据时才去关注的人里边去读取数据，假设用户关注了大量的用户，那么此时就会拉取海量的内容，对服务器压力巨大。
+
+![image-20230831155325105](./assets/image-20230831155325105.png)
+
+**推模式**：也叫做写扩散。
+
+推模式是没有写邮箱的，当张三写了一个内容，此时会主动的把张三写的内容发送到他的粉丝收件箱中去，假设此时李四再来读取，就不用再去临时拉取了
+
+优点：时效快，不用临时拉取
+
+缺点：内存压力大，假设一个大V写信息，很多人关注他， 就会写很多分数据到粉丝那边去
+
+![image-20230831155339273](./assets/image-20230831155339273.png)
+
+**推拉结合模式**：也叫做读写混合，兼具推和拉两种模式的优点。
+
+推拉模式是一个折中的方案，站在发件人这一段，如果是个普通的人，那么我们采用写扩散的方式，直接把数据写入到他的粉丝中去，因为普通的人他的粉丝关注量比较小，所以这样做没有压力，如果是大V，那么他是直接将数据先写入到一份到发件箱里边去，然后再直接写一份到活跃粉丝收件箱里边去，现在站在收件人这端来看，如果是活跃粉丝，那么大V和普通的人发的都会直接写入到自己收件箱里边来，而如果是普通的粉丝，由于他们上线不是很频繁，所以等他们上线时，再从发件箱里边去拉信息。
+
+![image-20230831155348513](./assets/image-20230831155348513.png)
+
+### 用推模式实现获取关注用户的博文
+
+需求：
+
+* 修改新增探店笔记的业务，在保存blog到数据库的同时，推送到粉丝的收件箱
+* 收件箱满足可以根据时间戳排序，必须用Redis的数据结构实现
+* 查询收件箱数据时，可以实现分页查询
+
+```java
+// 在保存blog到数据库的同时，推送到粉丝的收件箱
+@Override
+public Result saveBlog(Blog blog) {
+    // 获取登录用户
+    UserDTO user = UserHolder.getUser();
+    blog.setUserId(user.getId());
+    // 保存探店博文
+    boolean isSave = save(blog);
+    if(!isSave){
+        return Result.fail("新增笔记失败!");
+    }
+    // 获取粉丝列表，并且吧博文发到他们的邮箱
+    List<Follow> follows = followService.query().eq("follow_user_id", user.getId()).list();
+    for (Follow follow : follows) {
+
+        Long userId = follow.getUserId();
+        String key = FEED_KEY + userId;
+        stringRedisTemplate.opsForZSet().add(key, blog.getId().toString(), System.currentTimeMillis());
+    }
+    // 返回id
+    return Result.ok(blog.getId());
+}
+
+```
+
+**利用sortedSet 的 `ZREVRANGEBYSCORE key Max Min LIMIT offset count` 来实现分页查询**
+
+max：上一次分页的最后一个时间戳
+
+min：0
+
+offset：同时间戳<=max的第offset个开始计算
+
+count：查询几个
+
+```java
+// 实现feed流分页查询
+@Override
+public Result queryBlogOfFollow(Long max, Integer offset) {
+    // 1.获取当前用户
+    Long userId = UserHolder.getUser().getId();
+    // 2.查询收件箱 ZREVRANGEBYSCORE key Max Min LIMIT offset count
+    String key = FEED_KEY + userId;
+    Set<ZSetOperations.TypedTuple<String>> typedTuples = stringRedisTemplate.opsForZSet()
+        .reverseRangeByScoreWithScores(key, 0, max, offset, 2);
+    // 3.非空判断
+    if (typedTuples == null || typedTuples.isEmpty()) {
+        return Result.ok();
+    }
+    // 4.解析数据：blogId、minTime（时间戳）、offset
+    List<Long> ids = new ArrayList<>(typedTuples.size());
+    long minTime = 0; // 2
+    int os = 1; // 2
+    for (ZSetOperations.TypedTuple<String> tuple : typedTuples) { // 5 4 4 2 2
+        // 4.1.获取id
+        ids.add(Long.valueOf(tuple.getValue()));
+        // 4.2.获取分数(时间戳）
+        long time = tuple.getScore().longValue();
+        if(time == minTime){
+            os++;
+        }else{
+            minTime = time;
+            os = 1;
+        }
+    }
+	os = minTime == max ? os : os + offset;
+    // 5.根据id查询blog
+    String idStr = StrUtil.join(",", ids);
+    List<Blog> blogs = query().in("id", ids).last("ORDER BY FIELD(id," + idStr + ")").list();
+
+    for (Blog blog : blogs) {
+        // 5.1.查询blog有关的用户
+        queryBlogUser(blog);
+        // 5.2.查询blog是否被点赞
+        isBlogLiked(blog);
+    }
+
+    // 6.封装并返回
+    ScrollResult r = new ScrollResult();
+    r.setList(blogs);
+    r.setOffset(os);
+    r.setMinTime(minTime);
+
+    return Result.ok(r);
+}
+```
+
