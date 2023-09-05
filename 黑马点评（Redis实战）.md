@@ -1,6 +1,6 @@
 # 黑马点评（Redis实战）
 
-### 项目快速启动
+## 项目快速启动
 
 配置数据库，导入文件 [hmdp.sql](..\..\BaiduNetdiskDownload\7、Redis入门到实战教程\Redis-笔记资料\02-实战篇\资料\hmdp.sql) 
 
