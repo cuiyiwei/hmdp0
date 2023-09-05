@@ -2438,3 +2438,101 @@ public Result queryBlogOfFollow(Long max, Integer offset) {
 }
 ```
 
+
+
+## 附近商铺
+
+### 附近商户-GEO数据结构的基本用法
+
+GEO就是Geolocation的简写形式，代表地理坐标。Redis在3.2版本中加入了对GEO的支持，允许存储地理坐标信息，帮助我们根据经纬度来检索数据。常见的命令有：
+
+* GEOADD：添加一个地理空间信息，包含：经度（longitude）、纬度（latitude）、值（member）
+* GEODIST：计算指定的两个点之间的距离并返回
+* GEOHASH：将指定member的坐标转为hash字符串形式并返回
+* GEOPOS：返回指定member的坐标
+* GEORADIUS：指定圆心、半径，找到该圆内包含的所有member，并按照与圆心之间的距离排序后返回。6.以后已废弃
+* GEOSEARCH：在指定范围内搜索member，并按照与指定点之间的距离排序后返回。范围可以是圆形或矩形。6.2.新功能
+* GEOSEARCHSTORE：与GEOSEARCH功能一致，不过可以把结果存储到一个指定的key。 6.2.新功能
+
+### 代码实现
+
+> 将数据库中现有商铺的位置信息导入到redis中
+
+```java
+@Test
+public void loadShopLocation(){
+    List<Shop> shopList = shopService.list();
+
+    Map<Long, List<Shop>> map = shopList.stream().collect(Collectors.groupingBy(shop -> {
+        return shop.getTypeId();
+    }));
+
+    for (Map.Entry<Long, List<Shop>> entry : map.entrySet()) {
+        Long typeId = entry.getKey();
+        List<Shop> shops = entry.getValue();
+        String key = SHOP_GEO_KEY + typeId;
+        for (Shop shop : shops) {
+            stringRedisTemplate.opsForGeo().add(key, new Point(shop.getX(),shop.getY()), shop.getId().toString());
+        }
+    }
+
+}
+```
+
+> 功能代码
+
+```java
+@Override
+public Result queryShopByType(Integer typeId, Integer current, Double x, Double y) {
+    if( x == null || y == null){
+        // 根据类型分页查询
+        Page<Shop> page = query()
+                .eq("type_id", typeId)
+                .page(new Page<>(current, SystemConstants.DEFAULT_PAGE_SIZE));
+        // 返回数据
+        return Result.ok(page.getRecords());
+    }
+
+    int from = ( current - 1) * DEFAULT_BATCH_SIZE;
+    int end = current * DEFAULT_BATCH_SIZE;
+
+    String key =  SHOP_GEO_KEY + typeId;
+
+    GeoResults<RedisGeoCommands.GeoLocation<String>> results = stringRedisTemplate.opsForGeo().radius(
+            key,
+            new Circle(x,y, 5000),
+            RedisGeoCommands.GeoRadiusCommandArgs.newGeoRadiusArgs().includeDistance().limit(end));
+
+    if (results == null ) {
+        return Result.ok(Collections.emptyList());
+    }
+
+    List<GeoResult<RedisGeoCommands.GeoLocation<String>>> list = results.getContent();
+
+    if (list.size() <= from) {
+        // 没有下一页了，结束
+        return Result.ok(Collections.emptyList());
+    }
+    // 截取 from ~ end的部分
+    List<Long> ids = new ArrayList<>(list.size());
+    Map<String, Distance> distanceMap = new HashMap<>(list.size());
+    list.stream().skip(from).forEach(result -> {
+        // 获取店铺id
+        String shopIdStr = result.getContent().getName();
+        ids.add(Long.valueOf(shopIdStr));
+        // 获取距离
+        Distance distance = result.getDistance();
+        distanceMap.put(shopIdStr, distance);
+    });
+
+    // 根据id查询Shop
+    String idStr = StrUtil.join(",", ids);
+    List<Shop> shops = query().in("id", ids).last("ORDER BY FIELD(id," + idStr + ")").list();
+    for (Shop shop : shops) {
+        shop.setDistance(distanceMap.get(shop.getId().toString()).getValue());
+    }
+
+    return Result.ok(shops);
+
+}
+```
