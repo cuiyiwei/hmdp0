@@ -84,4 +84,18 @@ public class HmDianPingApplicationTests {
         }
 
     }
+
+    @Test
+    public void testHyperLogLog(){
+        String[] users = new String[1000000];
+
+        for (int i = 0; i < users.length; i++) {
+            users[i] = "user_" + i;
+        }
+        stringRedisTemplate.opsForHyperLogLog().add("hll",users);
+
+        Long size = stringRedisTemplate.opsForHyperLogLog().size("hll");
+
+        System.out.println("size = " + size);
+    }
 }
