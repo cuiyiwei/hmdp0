@@ -5,7 +5,6 @@ import cn.hutool.core.bean.copier.CopyOptions;
 import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Shop;
 import com.hmdp.entity.User;
-import com.hmdp.service.IUserService;
 import com.hmdp.service.impl.ShopServiceImpl;
 import com.hmdp.service.impl.UserServiceImpl;
 import lombok.Cleanup;

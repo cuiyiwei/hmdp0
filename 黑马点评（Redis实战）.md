@@ -2062,7 +2062,7 @@ XGROUP CREATE stream.orders g1 0 MKSTREAM
 
 
 
-## 达人探店
+## 达人探店-sortedSet
 
 ### 发布探店笔记
 
@@ -2172,7 +2172,7 @@ public Result queryLikesById(Long id) {
 }
 ```
 
-## 好友关注
+## 好友关注-sortedSet 
 
 在这个功能模块中，我们要实现对用户的关注、取消关注、获得共同关注以及获取关注用户的动态等功能。
 
@@ -2440,7 +2440,7 @@ public Result queryBlogOfFollow(Long max, Integer offset) {
 
 
 
-## 附近商铺
+## 附近商铺-GEO
 
 ### 附近商户-GEO数据结构的基本用法
 
@@ -2534,5 +2534,47 @@ public Result queryShopByType(Integer typeId, Integer current, Double x, Double 
 
     return Result.ok(shops);
 
+}
+```
+
+
+
+## 用户签到-BitMap
+
+我们按月来统计用户签到信息，签到记录为1，未签到则记录为0.
+
+把每一个bit位对应当月的每一天，形成了映射关系。用0和1标示业务状态，这种思路就称为位图（BitMap）。这样我们就用极小的空间，来实现了大量数据的表示
+
+Redis中是利用string类型数据结构实现BitMap，因此最大上限是512M，转换为bit则是 2^32个bit位。
+
+![image-20230905143922634](./assets/image-20230905143922634.png)
+
+BitMap的操作命令有：
+
+* SETBIT：向指定位置（offset）存入一个0或1
+* GETBIT ：获取指定位置（offset）的bit值
+* BITCOUNT ：统计BitMap中值为1的bit位的数量
+* BITFIELD ：操作（查询、修改、自增）BitMap中bit数组中的指定位置（offset）的值
+* BITFIELD_RO ：获取BitMap中bit数组，并以十进制形式返回
+* BITOP ：将多个BitMap的结果做位运算（与 、或、异或）
+* BITPOS ：查找bit数组中指定范围内第一个0或1出现的位置
+
+> 代码实现
+
+```java
+@Override
+public Result sign() {
+    Long userId = UserHolder.getUser().getId();
+
+    LocalDateTime now = LocalDateTime.now();
+
+    String keySuffix = now.format(DateTimeFormatter.ofPattern(":yyyyMM"));
+    String key = USER_SIGN_KEY + userId + keySuffix;
+
+    int dayOfMonth = now.getDayOfMonth();
+
+    stringRedisTemplate.opsForValue().setBit(key, dayOfMonth - 1, true);
+
+    return Result.ok();
 }
 ```
