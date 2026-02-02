@@ -7,11 +7,14 @@ import com.hmdp.entity.Shop;
 import com.hmdp.entity.User;
 import com.hmdp.service.impl.ShopServiceImpl;
 import com.hmdp.service.impl.UserServiceImpl;
+import com.hmdp.utils.RedisIdWorker;
 import lombok.Cleanup;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.geo.Point;
+import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.context.junit4.SpringRunner;
 
@@ -20,6 +23,9 @@ import java.io.BufferedWriter;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -38,6 +44,32 @@ public class HmDianPingApplicationTests {
     UserServiceImpl userService;
     @Resource
     ShopServiceImpl shopService;
+    @Resource
+    private RedisIdWorker redisIdWorker;
+    //500 线程
+    private ExecutorService es  = Executors.newFixedThreadPool(500);
+    @Test
+    public void testIdWorker(){
+        CountDownLatch latvh = new CountDownLatch(300);
+        Runnable task =() ->{
+            for(int i=0;i<100;i++){
+                long id = redisIdWorker.nextId("order");
+                System.out.println("id=" + id);
+            }
+            latvh.countDown();
+        };
+        long begin = System.currentTimeMillis();
+        for(int i=0;i<300;i++){
+            es.submit(task);
+        }
+        try {
+            latvh.await();
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
+        }
+        long end = System.currentTimeMillis();
+        System.out.println(("time=" + (end-begin)));
+    }
 
     @Resource
     StringRedisTemplate stringRedisTemplate;
@@ -97,5 +129,20 @@ public class HmDianPingApplicationTests {
         Long size = stringRedisTemplate.opsForHyperLogLog().size("hll");
 
         System.out.println("size = " + size);
+    }
+
+    @Autowired
+    private RedisTemplate<String, String> redisTemplate;
+    @Test
+    public void testConnection() {
+        try {
+            // 往Redis存值
+            redisTemplate.opsForValue().set("test_key", "hello_redis");
+            // 从Redis取值
+            String value = redisTemplate.opsForValue().get("test_key");
+            System.out.println("Redis连接成功！测试值：" + value);
+        } catch (Exception e) {
+            System.err.println("Redis连接失败：" + e.getMessage());
+        }
     }
 }

@@ -11,7 +11,7 @@ import java.time.format.DateTimeFormatter;
 @Component
 public class RedisIdWorker {
     /**
-     * 开始时间戳 2000-1-1
+     * 开始时间戳 2020-1-1
      */
     private static final long BEGIN_TIMESTAMP = 1640995200L;
     /**
@@ -34,7 +34,7 @@ public class RedisIdWorker {
         // 2.2.自增长
         long count = stringRedisTemplate.opsForValue().increment("icr:" + keyPrefix + ":" + date);
 
-        // 3.拼接并返回
+        // 3.拼接并返回  时间戳左移32位   或运算填充
         return timeStamp << 32 | count;
 
     }

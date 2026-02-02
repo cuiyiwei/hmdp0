@@ -43,6 +43,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
     StringRedisTemplate stringRedisTemplate;
     @Override
     public Result sentCode(String phone, HttpSession session) {
+//        不符合  正则表达式校验
         if( !RegexUtils.isCodeInvalid(phone))  return Result.fail("手机号格式错误!");
 
         String code = RandomUtil.randomNumbers(6);
@@ -79,7 +80,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
             user = new User();
             user.setPhone(phone);
             user.setNickName(USER_NICK_NAME_PREFIX+RandomUtil.randomString(10));
-            save(user);
+            save(user);  //mybatis_plus 的方法
         }
         //7.保存用户信息到Redis中,生成token，返回给前端
         UserDTO userDTO = new UserDTO();
